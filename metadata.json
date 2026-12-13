@@ -1,0 +1,6 @@
+{
+  "name": "StrikeX Trading Terminal",
+  "description": "OptionX-style NSE & BSE personal trading terminal with Fyers v3 broker connectivity, live/paper execution modes, multi-level price ladder, option chain, bracket/OCO orchestration, and production safety controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

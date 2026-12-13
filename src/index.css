@@ -1,0 +1,127 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-serif: 'Playfair Display', Georgia, 'Times New Roman', serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    /* Light OptionX Theme Tokens (Default) */
+    --ox-bg: #f4f6fa;
+    --ox-surface: #ffffff;
+    --ox-surface-alt: #fafbfd;
+    --ox-surface-hover: #f1f5f9;
+    --ox-border: #e5e7eb;
+    --ox-border-strong: #cbd5e1;
+    --ox-text: #0f172a;
+    --ox-text-muted: #475569;
+    --ox-text-subtle: #64748b;
+    --ox-input: #ffffff;
+  }
+
+  .dark {
+    /* Dark OptionX Theme Tokens */
+    --ox-bg: #080c13;
+    --ox-surface: #0e141f;
+    --ox-surface-alt: #0b1019;
+    --ox-surface-hover: #151f30;
+    --ox-border: #1e293b;
+    --ox-border-strong: #334155;
+    --ox-text: #f1f5f9;
+    --ox-text-muted: #94a3b8;
+    --ox-text-subtle: #64748b;
+    --ox-input: #090d14;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    background-color: var(--ox-bg);
+    color: var(--ox-text);
+  }
+
+  .font-serif {
+    font-family: var(--font-serif);
+  }
+
+  .font-mono,
+  .tabular-nums {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.ox-bg {
+  background-color: var(--ox-bg);
+}
+.ox-surface {
+  background-color: var(--ox-surface);
+}
+.ox-surface-alt {
+  background-color: var(--ox-surface-alt);
+}
+.ox-input {
+  background-color: var(--ox-input);
+  color: var(--ox-text);
+  border-color: var(--ox-border);
+}
+.ox-border {
+  border-color: var(--ox-border);
+}
+.ox-text {
+  color: var(--ox-text);
+}
+.ox-muted {
+  color: var(--ox-text-muted);
+}
+
+@keyframes oxScrollUp {
+  0% {
+    transform: translateY(0);
+  }
+  100% {
+    transform: translateY(-50%);
+  }
+}
+
+@keyframes oxScrollDown {
+  0% {
+    transform: translateY(-50%);
+  }
+  100% {
+    transform: translateY(0);
+  }
+}
+
+.ox-marquee-up {
+  animation: oxScrollUp 34s linear infinite;
+}
+.ox-marquee-down {
+  animation: oxScrollDown 30s linear infinite;
+}
+.ox-marquee-up:hover,
+.ox-marquee-down:hover {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ox-marquee-up,
+  .ox-marquee-down {
+    animation: none;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--ox-border-strong);
+  border-radius: 3px;
+}
