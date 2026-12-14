@@ -144,6 +144,7 @@ export function BrokerSelectionPage({
   const [brokers, setBrokers] = useState<BrokerCatalogItem[]>(FALLBACK_BROKERS);
   const [selectedBrokerId, setSelectedBrokerId] = useState<BrokerId | null>(null);
   const [busy, setBusy] = useState(false);
+  const [oauthWaiting, setOauthWaiting] = useState(false);
   const [manualCode, setManualCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const popupRef = useRef<Window | null>(null);
@@ -173,6 +174,17 @@ export function BrokerSelectionPage({
     }
   };
 
+  const cancelOAuthWait = useCallback(() => {
+    stopPolling();
+    try {
+      popupRef.current?.close();
+    } catch {
+      // ignore COOP close restriction
+    }
+    popupRef.current = null;
+    setOauthWaiting(false);
+  }, []);
+
   useEffect(() => {
     const handleOAuthPayload = (data: { type?: string; error?: string } | null | undefined) => {
       if (!data) return;
@@ -184,6 +196,7 @@ export function BrokerSelectionPage({
           // ignore COOP close restriction
         }
         popupRef.current = null;
+        setOauthWaiting(false);
         setBusy(false);
         setError(null);
         const targetName = selectedBroker?.name || 'Broker';
@@ -193,6 +206,7 @@ export function BrokerSelectionPage({
       } else if (data.type === 'BROKER_OAUTH_ERROR' || data.type === 'FYERS_OAUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
+        setOauthWaiting(false);
         setBusy(false);
         setError(String(data.error || 'Broker OAuth failed.'));
       }
@@ -238,6 +252,7 @@ export function BrokerSelectionPage({
   };
 
   const handleBackendConnect = async (broker: BrokerCatalogItem) => {
+    cancelOAuthWait();
     setBusy(true);
     setError(null);
     try {
@@ -255,14 +270,14 @@ export function BrokerSelectionPage({
   };
 
   const handleLaunchOAuth = async (broker: BrokerCatalogItem) => {
-    setBusy(true);
+    setOauthWaiting(true);
     setError(null);
     try {
       await api.selectBroker(broker.id);
       const { url } = await api.getBrokerAuthUrl(broker.id);
       const popup = window.open(url, `${broker.id.toLowerCase()}_oauth_popup`, 'width=600,height=720');
       if (!popup) {
-        setBusy(false);
+        setOauthWaiting(false);
         setError('Popups are blocked by your browser. Allow popups and retry.');
         return;
       }
@@ -294,7 +309,7 @@ export function BrokerSelectionPage({
                 // ignore
               }
               popupRef.current = null;
-              setBusy(false);
+              setOauthWaiting(false);
               setSelectedBrokerId(null);
               onEnterTerminal(broker.name);
               return;
@@ -309,11 +324,11 @@ export function BrokerSelectionPage({
         if (isClosed) {
           stopPolling();
           popupRef.current = null;
-          setBusy(false);
+          setOauthWaiting(false);
         }
       }, 600);
     } catch (err) {
-      setBusy(false);
+      setOauthWaiting(false);
       setError(err instanceof Error ? err.message : `Unable to launch ${broker.name} login.`);
     }
   };
@@ -426,7 +441,10 @@ export function BrokerSelectionPage({
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedBrokerId(null)}
+                onClick={() => {
+                  cancelOAuthWait();
+                  setSelectedBrokerId(null);
+                }}
                 className="text-slate-400 hover:text-slate-700 cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -506,6 +524,9 @@ export function BrokerSelectionPage({
                       <Copy className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Register this exact URL in your {selectedBroker.name} Developer Dashboard. Note: published URLs differ from preview URLs.
+                  </p>
                 </div>
               )}
 
@@ -518,14 +539,14 @@ export function BrokerSelectionPage({
                       type="text"
                       value={manualCode}
                       onChange={(e) => setManualCode(e.target.value)}
-                      placeholder="Optional: paste request_token / auth_code manually"
+                      placeholder="Paste auth_code or full redirected callback URL"
                       className="flex-1 px-3 py-2 rounded-md border border-slate-300 text-slate-900 font-mono text-[11px] focus:outline-none focus:border-indigo-500"
                     />
                     <button
                       type="button"
                       disabled={busy || !manualCode.trim()}
                       onClick={() => void handleBackendConnect(selectedBroker)}
-                      className="px-3 py-2 rounded-md bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-semibold cursor-pointer"
+                      className="px-3 py-2 rounded-md bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-semibold cursor-pointer whitespace-nowrap"
                     >
                       Verify Code
                     </button>
@@ -568,25 +589,39 @@ export function BrokerSelectionPage({
                       )}
 
                     {selectedBroker.envConfigured && selectedBroker.authFlow === 'OAUTH_DAILY' && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleLaunchOAuth(selectedBroker)}
-                        className="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>
-                          {busy
-                            ? `Waiting for ${selectedBroker.name} login...`
-                            : `Launch ${selectedBroker.name} Daily OAuth Login`}
-                        </span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busy || oauthWaiting}
+                          onClick={() => void handleLaunchOAuth(selectedBroker)}
+                          className="flex-1 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>
+                            {oauthWaiting
+                              ? `Waiting for ${selectedBroker.name} login...`
+                              : `Launch ${selectedBroker.name} Daily OAuth Login`}
+                          </span>
+                        </button>
+                        {oauthWaiting && (
+                          <button
+                            type="button"
+                            onClick={cancelOAuthWait}
+                            className="px-3.5 py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
                     )}
 
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => void handleSelectAndOpenPaper(selectedBroker)}
+                      onClick={() => {
+                        cancelOAuthWait();
+                        void handleSelectAndOpenPaper(selectedBroker);
+                      }}
                       className="w-full py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold cursor-pointer"
                     >
                       Select {selectedBroker.name} &amp; Open Terminal (Paper Mode until Live Verified)

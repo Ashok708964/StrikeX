@@ -61,13 +61,15 @@ import {
   reconcileFyersLiveState,
   saveUserFyersCredentials,
 } from './server/fyersClient.ts';
-import { marketEngine } from './server/marketEngine.ts';
+import { marketEngine, type LiveFeedProvider } from './server/marketEngine.ts';
 import {
   consumeFyersOAuthState,
   createFyersOAuthState,
+  extractAuthCodeInput,
   FYERS_STATE_COOKIE_NAME,
   renderOAuthCallbackHtml,
 } from './server/oauthHelpers.ts';
+import { fetchUpstoxLiveOptionChain } from './server/upstoxClient.ts';
 import {
   applyLiveReconciledFillDeltas,
   cancelOrder,
@@ -120,6 +122,12 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
 
 function parseMode(val: unknown): TradingMode {
   return val === 'LIVE' ? 'LIVE' : 'PAPER';
+}
+
+function clampFinite(val: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
 }
 
 function buildTerminalSnapshot(userId: string, mode: TradingMode): TerminalSnapshot {
@@ -332,7 +340,7 @@ app.post('/api/brokers/:broker/connect', requireAuth, async (req: AuthedRequest,
     res.status(400).json({ error: 'Unsupported broker.' });
     return;
   }
-  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : undefined;
+  const code = typeof req.body?.code === 'string' ? extractAuthCodeInput(req.body.code) : undefined;
   const totpOverride = typeof req.body?.totp === 'string' ? req.body.totp.trim() : undefined;
   const result = await connectOrExchangeBroker({
     userId: req.user!.id,
@@ -434,6 +442,7 @@ app.get(['/auth/callback/:broker', '/auth/callback/:broker/'], async (req, res) 
   }
 
   try {
+    setActiveBroker(verified.userId, brokerId);
     const connected = await connectOrExchangeBroker({
       userId: verified.userId,
       broker: brokerId,
@@ -443,6 +452,7 @@ app.get(['/auth/callback/:broker', '/auth/callback/:broker/'], async (req, res) 
       res.status(400).type('html').send(renderOAuthCallbackHtml(false, connected.error, meta.name, brokerId));
       return;
     }
+    await reconcileActiveBrokerLiveState(verified.userId, brokerId).catch(() => {});
     res.type('html').send(renderOAuthCallbackHtml(true, undefined, meta.name, brokerId));
   } catch (err) {
     console.error(`${meta.name} callback error:`, err);
@@ -538,7 +548,7 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 });
 
 app.post('/api/fyers/exchange-code', requireAuth, async (req: AuthedRequest, res) => {
-  const authCode = typeof req.body?.authCode === 'string' ? req.body.authCode.trim() : '';
+  const authCode = typeof req.body?.authCode === 'string' ? extractAuthCodeInput(req.body.authCode) : '';
   if (!authCode) {
     res.status(400).json({ error: 'Paste the auth_code returned by Fyers redirect URL.' });
     return;
@@ -611,6 +621,15 @@ app.post('/api/instruments/sync-master', requireAuth, async (req: AuthedRequest,
   res.json({ ...result, meta: getSymbolMasterInfo() });
 });
 
+function resolveLiveFeedProvider(userId: string): LiveFeedProvider | null {
+  const broker = getActiveBrokerStatus(userId);
+  if (!broker.connected) return null;
+  if (broker.broker === 'FYERS' || broker.broker === 'UPSTOX') {
+    return broker.broker;
+  }
+  return null;
+}
+
 app.get('/api/market/quotes', requireAuth, async (req: AuthedRequest, res) => {
   const raw = typeof req.query['symbols'] === 'string' ? req.query['symbols'] : '';
   const syms = raw
@@ -618,8 +637,8 @@ app.get('/api/market/quotes', requireAuth, async (req: AuthedRequest, res) => {
     .map((s) => s.trim().toUpperCase())
     .filter(Boolean);
 
-  const broker = getActiveBrokerStatus(req.user!.id);
-  if (syms.length > 0 && broker.broker === 'FYERS' && broker.connected) {
+  const provider = resolveLiveFeedProvider(req.user!.id);
+  if (syms.length > 0 && provider) {
     const now = Date.now();
     const needsFetch = syms.some((s) => {
       const q = marketEngine.getQuote(s);
@@ -627,7 +646,7 @@ app.get('/api/market/quotes', requireAuth, async (req: AuthedRequest, res) => {
     });
     if (needsFetch) {
       try {
-        await marketEngine.overlayFyersLiveFeed(req.user!.id, syms);
+        await marketEngine.overlayBrokerLiveFeed(req.user!.id, provider, syms);
       } catch {
         // Return whatever live quotes are cached if transient broker error occurs
       }
@@ -642,14 +661,14 @@ app.get('/api/market/depth', requireAuth, async (req: AuthedRequest, res) => {
     res.status(400).json({ error: 'Provide a valid NSE/BSE symbol for live market depth.' });
     return;
   }
-  const broker = getActiveBrokerStatus(req.user!.id);
-  if (broker.broker !== 'FYERS' || !broker.connected) {
-    res.status(503).json({ error: 'Fyers is not connected. Connect Fyers to load live market depth.' });
+  const provider = resolveLiveFeedProvider(req.user!.id);
+  if (!provider) {
+    res.status(503).json({ error: 'Connect Fyers or Upstox to load live market depth.' });
     return;
   }
-  const tick = await marketEngine.fetchAndIngestLiveDepth(req.user!.id, symbol);
+  const tick = await marketEngine.fetchAndIngestLiveDepth(req.user!.id, symbol, provider);
   if (!tick) {
-    res.status(404).json({ error: `No live Fyers market depth available for ${symbol}.` });
+    res.status(404).json({ error: `No live ${provider} market depth available for ${symbol}.` });
     return;
   }
   res.json({ quote: tick });
@@ -664,11 +683,12 @@ app.get('/api/market/candles', requireAuth, async (req: AuthedRequest, res) => {
     | '5m'
     | '15m'
     | '1D';
-  const broker = getActiveBrokerStatus(req.user!.id);
+  const provider = resolveLiveFeedProvider(req.user!.id);
   const result = await marketEngine.getCandles(
     symbol,
     tf,
-    broker.broker === 'FYERS' && broker.connected ? req.user!.id : undefined,
+    provider ? req.user!.id : undefined,
+    provider ?? 'FYERS',
   );
   if (!result.ok) {
     res.status(result.statusCode).json({ error: result.error });
@@ -680,7 +700,11 @@ app.get('/api/market/candles', requireAuth, async (req: AuthedRequest, res) => {
 app.get('/api/market/option-chain', requireAuth, async (req: AuthedRequest, res) => {
   const underlying = typeof req.query['underlying'] === 'string' ? req.query['underlying'] : 'NIFTY';
   const expiry = typeof req.query['expiry'] === 'string' ? req.query['expiry'] : undefined;
-  const result = await fetchFyersLiveOptionChain(req.user!.id, underlying, expiry);
+  const broker = getActiveBrokerStatus(req.user!.id);
+  const result =
+    broker.broker === 'UPSTOX'
+      ? await fetchUpstoxLiveOptionChain(req.user!.id, underlying, expiry)
+      : await fetchFyersLiveOptionChain(req.user!.id, underlying, expiry);
   if (!result.ok) {
     res.status(result.statusCode).json({ error: result.error });
     return;
@@ -698,9 +722,9 @@ app.post('/api/orders/preview', requireAuth, async (req: AuthedRequest, res) => 
   const symbol = String(req.body?.symbol || '');
   let quote = marketEngine.getQuote(symbol);
   if ((!quote || !(quote.ltp > 0) || Date.now() - quote.timestamp > 5000) && symbol.includes(':')) {
-    const broker = getActiveBrokerStatus(req.user!.id);
-    if (broker.broker === 'FYERS' && broker.connected) {
-      await marketEngine.overlayFyersLiveFeed(req.user!.id, [symbol], symbol).catch(() => {});
+    const provider = resolveLiveFeedProvider(req.user!.id);
+    if (provider) {
+      await marketEngine.overlayBrokerLiveFeed(req.user!.id, provider, [symbol], symbol).catch(() => {});
       quote = marketEngine.getQuote(symbol);
     }
   }
@@ -914,9 +938,11 @@ app.post('/api/safety/lock-live', requireAuth, (req: AuthedRequest, res) => {
 
 app.patch('/api/safety/limits', requireAuth, (req: AuthedRequest, res) => {
   const cur = getSafetyLimits(req.user!.id);
-  const maxOrdersPerSession = Math.max(1, Math.min(500, Number(req.body?.maxOrdersPerSession ?? cur.maxOrdersPerSession)));
-  const maxOrderValue = Math.max(10_000, Math.min(100_000_000, Number(req.body?.maxOrderValue ?? cur.maxOrderValue)));
-  const maxDailyLoss = Math.max(1000, Math.min(50_000_000, Number(req.body?.maxDailyLoss ?? cur.maxDailyLoss)));
+  const maxOrdersPerSession = Math.round(
+    clampFinite(req.body?.maxOrdersPerSession, cur.maxOrdersPerSession, 1, 500),
+  );
+  const maxOrderValue = clampFinite(req.body?.maxOrderValue, cur.maxOrderValue, 10_000, 100_000_000);
+  const maxDailyLoss = clampFinite(req.body?.maxDailyLoss, cur.maxDailyLoss, 1000, 50_000_000);
   const requireLadderConfirmPaper =
     req.body?.requireLadderConfirmPaper !== undefined
       ? Boolean(req.body.requireLadderConfirmPaper)
@@ -947,7 +973,7 @@ app.patch('/api/safety/limits', requireAuth, (req: AuthedRequest, res) => {
 
 app.patch('/api/paper/settings', requireAuth, (req: AuthedRequest, res) => {
   const cur = getPaperAccount(req.user!.id);
-  const slippageBps = Math.max(0, Math.min(50, Number(req.body?.slippageBps ?? cur.slippageBps)));
+  const slippageBps = clampFinite(req.body?.slippageBps, cur.slippageBps, 0, 50);
   const enablePartialFills =
     req.body?.enablePartialFills !== undefined
       ? Boolean(req.body.enablePartialFills)
@@ -961,7 +987,7 @@ app.patch('/api/paper/settings', requireAuth, (req: AuthedRequest, res) => {
 });
 
 app.post('/api/paper/reset', requireAuth, (req: AuthedRequest, res) => {
-  const startingCapital = Math.max(50_000, Math.min(100_000_000, Number(req.body?.startingCapital || 1_000_000)));
+  const startingCapital = clampFinite(req.body?.startingCapital, 1_000_000, 50_000, 100_000_000);
   const now = Date.now();
   db.prepare(`DELETE FROM orders WHERE user_id = ? AND mode = 'PAPER'`).run(req.user!.id);
   db.prepare(`DELETE FROM trades WHERE user_id = ? AND mode = 'PAPER'`).run(req.user!.id);
@@ -1062,13 +1088,13 @@ app.post('/api/algo/rules', requireAuth, (req: AuthedRequest, res) => {
     ['LTP_ABOVE', 'LTP_BELOW', 'VWAP_CROSS_ABOVE', 'VWAP_CROSS_BELOW'].includes(req.body?.triggerMetric)
       ? req.body.triggerMetric
       : 'LTP_ABOVE',
-    Number(req.body?.triggerValue || 0),
+    clampFinite(req.body?.triggerValue, 0, 0, 10_000_000),
     req.body?.side === 'SELL' ? 'SELL' : 'BUY',
     qty,
     ['INTRADAY', 'MARGIN', 'CNC'].includes(req.body?.product) ? req.body.product : 'INTRADAY',
     ['MARKET', 'LIMIT'].includes(req.body?.orderType) ? req.body.orderType : 'MARKET',
-    Math.max(0, Number(req.body?.targetPoints || 0)),
-    Math.max(0, Number(req.body?.slPoints || 0)),
+    clampFinite(req.body?.targetPoints, 0, 0, 100_000),
+    clampFinite(req.body?.slPoints, 0, 0, 100_000),
     now,
   );
 
@@ -1215,7 +1241,7 @@ app.put('/api/workspace', requireAuth, (req: AuthedRequest, res) => {
 
 app.get('/api/audit', requireAuth, (req: AuthedRequest, res) => {
   const modeFilter = typeof req.query['mode'] === 'string' ? req.query['mode'] : 'ALL';
-  const limit = Math.max(10, Math.min(400, Number(req.query['limit'] || 150)));
+  const limit = Math.round(clampFinite(req.query['limit'], 150, 10, 400));
   const rows =
     modeFilter === 'ALL'
       ? (db
@@ -1280,7 +1306,7 @@ marketEngine.subscribeTicks((ticks: QuoteTick[]) => {
 const livePollInFlight = new Set<string>();
 const lastLivePullAt = new Map<string, number>();
 
-async function pullFyersLiveFeedForUser(
+async function pullBrokerLiveFeedForUser(
   userId: string,
   symbols: string[],
   ladderSymbol?: string,
@@ -1291,27 +1317,26 @@ async function pullFyersLiveFeedForUser(
   if (minIntervalMs > 0 && now - (lastLivePullAt.get(userId) ?? 0) < minIntervalMs) {
     return;
   }
-  const broker = getActiveBrokerStatus(userId);
-  if (broker.broker !== 'FYERS' || !broker.connected) return;
+  const provider = resolveLiveFeedProvider(userId);
+  if (!provider) return;
 
   livePollInFlight.add(userId);
   lastLivePullAt.set(userId, now);
   try {
-    await marketEngine.overlayFyersLiveFeed(userId, symbols, ladderSymbol);
+    await marketEngine.overlayBrokerLiveFeed(userId, provider, symbols, ladderSymbol);
   } catch {
-    // Transient Fyers polling error handled gracefully without interrupting WS hub
+    // Transient broker polling error handled gracefully without interrupting WS hub
   } finally {
     livePollInFlight.delete(userId);
   }
 }
 
-// Rate-limited live Fyers feed poller for connected users (respecting 10 req/s & 200 req/min)
+// Rate-limited live broker feed poller for connected Fyers / Upstox users
 setInterval(() => {
   const userSubs = new Map<string, { symbols: Set<string>; ladder?: string }>();
   for (const c of clients) {
     if (!c.userId || c.ws.readyState !== WebSocket.OPEN) continue;
-    const broker = getActiveBrokerStatus(c.userId);
-    if (broker.broker !== 'FYERS' || !broker.connected) continue;
+    if (!resolveLiveFeedProvider(c.userId)) continue;
     let entry = userSubs.get(c.userId);
     if (!entry) {
       entry = { symbols: new Set(ALWAYS_STREAM_SYMBOLS), ladder: c.activeLadderSymbol ?? undefined };
@@ -1322,7 +1347,7 @@ setInterval(() => {
   }
 
   for (const [uid, info] of userSubs.entries()) {
-    void pullFyersLiveFeedForUser(uid, Array.from(info.symbols), info.ladder);
+    void pullBrokerLiveFeedForUser(uid, Array.from(info.symbols), info.ladder);
   }
 }, 1500);
 
@@ -1399,7 +1424,7 @@ async function startServer() {
           if (cached.length > 0) {
             ws.send(JSON.stringify({ type: 'TICKS', payload: cached }));
           }
-          void pullFyersLiveFeedForUser(user.id, Array.from(conn.subscriptions), undefined, 500);
+          void pullBrokerLiveFeedForUser(user.id, Array.from(conn.subscriptions), undefined, 500);
         } else if (msg.type === 'SUBSCRIBE' && conn.userId) {
           if (Array.isArray(msg.symbols)) {
             conn.subscriptions = new Set([
@@ -1419,7 +1444,7 @@ async function startServer() {
           if (cached.length > 0) {
             ws.send(JSON.stringify({ type: 'TICKS', payload: cached }));
           }
-          void pullFyersLiveFeedForUser(
+          void pullBrokerLiveFeedForUser(
             conn.userId,
             Array.from(conn.subscriptions),
             conn.activeLadderSymbol ?? undefined,
@@ -1436,6 +1461,30 @@ async function startServer() {
     ws.on('close', () => {
       clients.delete(conn);
     });
+  });
+
+  // Safe JSON error handler for malformed JSON payloads and unexpected API errors
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const status =
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    if (req.path.startsWith('/api/')) {
+      const message =
+        status === 400
+          ? 'Malformed JSON request body.'
+          : 'Internal server error. Please retry.';
+      res.status(status).json({ error: message });
+      return;
+    }
+    next(err);
   });
 
   if (process.env['NODE_ENV'] !== 'production') {

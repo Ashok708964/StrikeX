@@ -10,6 +10,13 @@ import {
   fetchFyersLiveQuotes,
   type LiveOptionChainMeta,
 } from './fyersClient.ts';
+import {
+  fetchUpstoxLiveDepth,
+  fetchUpstoxLiveHistory,
+  fetchUpstoxLiveQuotes,
+} from './upstoxClient.ts';
+
+export type LiveFeedProvider = 'FYERS' | 'UPSTOX';
 
 type TickListener = (ticks: QuoteTick[]) => void;
 
@@ -35,16 +42,22 @@ class MarketEngine {
   }
 
   /**
-   * Pulls live Fyers quotes and 5-level depth for a connected user's subscribed symbols,
-   * upserting every symbol into the authoritative live quote store and broadcasting to WS clients.
+   * Pulls live broker quotes and 5-level depth (Fyers or Upstox) for a connected user's
+   * subscribed symbols, upserting every symbol into the authoritative live quote store
+   * and broadcasting to WS clients.
    */
-  async overlayFyersLiveFeed(
+  async overlayBrokerLiveFeed(
     userId: string,
+    provider: LiveFeedProvider,
     symbols: string[],
     activeLadderSymbol?: string,
   ): Promise<QuoteTick[]> {
     const now = Date.now();
-    const liveQuotes = await fetchFyersLiveQuotes(userId, symbols);
+    const feedTag: QuoteTick['feedSource'] = provider === 'UPSTOX' ? 'UPSTOX_LIVE' : 'FYERS_LIVE';
+    const liveQuotes =
+      provider === 'UPSTOX'
+        ? await fetchUpstoxLiveQuotes(userId, symbols)
+        : await fetchFyersLiveQuotes(userId, symbols);
     const updatedMap = new Map<string, QuoteTick>();
 
     for (const [rawSym, patch] of liveQuotes.entries()) {
@@ -69,19 +82,19 @@ class MarketEngine {
         vwap: patch.vwap ?? existing?.vwap ?? ltp,
         bid,
         ask,
-        bids: existing?.bids ?? [],
-        asks: existing?.asks ?? [],
-        totalBuyQty: existing?.totalBuyQty,
-        totalSellQty: existing?.totalSellQty,
-        upperCircuit: existing?.upperCircuit,
-        lowerCircuit: existing?.lowerCircuit,
+        bids: patch.bids && patch.bids.length > 0 ? patch.bids : (existing?.bids ?? []),
+        asks: patch.asks && patch.asks.length > 0 ? patch.asks : (existing?.asks ?? []),
+        totalBuyQty: patch.totalBuyQty ?? existing?.totalBuyQty,
+        totalSellQty: patch.totalSellQty ?? existing?.totalSellQty,
+        upperCircuit: patch.upperCircuit ?? existing?.upperCircuit,
+        lowerCircuit: patch.lowerCircuit ?? existing?.lowerCircuit,
         iv: existing?.iv,
         delta: existing?.delta,
         gamma: existing?.gamma,
         theta: existing?.theta,
         vega: existing?.vega,
         timestamp: patch.timestamp ?? now,
-        feedSource: 'FYERS_LIVE',
+        feedSource: feedTag,
       };
       this.quotes.set(sym, nextTick);
       this.appendToLiveCandle(sym, nextTick.ltp, 0);
@@ -89,8 +102,13 @@ class MarketEngine {
     }
 
     const ladderSym = activeLadderSymbol?.trim().toUpperCase();
-    if (ladderSym && !ladderSym.endsWith('-INDEX')) {
-      const depthTick = await this.fetchLiveDepthTick(userId, ladderSym);
+    // Upstox full quotes already carry 5-level depth; only fetch separate depth if missing or on Fyers
+    if (
+      ladderSym &&
+      !ladderSym.endsWith('-INDEX') &&
+      (provider === 'FYERS' || (updatedMap.get(ladderSym)?.bids.length ?? 0) === 0)
+    ) {
+      const depthTick = await this.fetchLiveDepthTick(userId, ladderSym, provider);
       if (depthTick) {
         updatedMap.set(ladderSym, depthTick);
       }
@@ -105,9 +123,25 @@ class MarketEngine {
     return updated;
   }
 
-  private async fetchLiveDepthTick(userId: string, symbol: string): Promise<QuoteTick | null> {
+  async overlayFyersLiveFeed(
+    userId: string,
+    symbols: string[],
+    activeLadderSymbol?: string,
+  ): Promise<QuoteTick[]> {
+    return this.overlayBrokerLiveFeed(userId, 'FYERS', symbols, activeLadderSymbol);
+  }
+
+  private async fetchLiveDepthTick(
+    userId: string,
+    symbol: string,
+    provider: LiveFeedProvider = 'FYERS',
+  ): Promise<QuoteTick | null> {
     const sym = symbol.trim().toUpperCase();
-    const depth = await fetchFyersLiveDepth(userId, sym);
+    const feedTag: QuoteTick['feedSource'] = provider === 'UPSTOX' ? 'UPSTOX_LIVE' : 'FYERS_LIVE';
+    const depth =
+      provider === 'UPSTOX'
+        ? await fetchUpstoxLiveDepth(userId, sym)
+        : await fetchFyersLiveDepth(userId, sym);
     if (!depth) return null;
     const existing = this.quotes.get(sym);
     const ltp = depth.ltp ?? existing?.ltp ?? depth.bids[0]?.price ?? depth.asks[0]?.price ?? 0;
@@ -142,15 +176,19 @@ class MarketEngine {
       theta: existing?.theta,
       vega: existing?.vega,
       timestamp: Date.now(),
-      feedSource: 'FYERS_LIVE',
+      feedSource: feedTag,
     };
     this.quotes.set(sym, nextTick);
     if (ltp > 0) this.appendToLiveCandle(sym, ltp, 0);
     return { ...nextTick };
   }
 
-  async fetchAndIngestLiveDepth(userId: string, symbol: string): Promise<QuoteTick | null> {
-    const tick = await this.fetchLiveDepthTick(userId, symbol);
+  async fetchAndIngestLiveDepth(
+    userId: string,
+    symbol: string,
+    provider: LiveFeedProvider = 'FYERS',
+  ): Promise<QuoteTick | null> {
+    const tick = await this.fetchLiveDepthTick(userId, symbol, provider);
     if (tick) {
       for (const listener of this.listeners) {
         listener([tick]);
@@ -160,12 +198,16 @@ class MarketEngine {
   }
 
   /**
-   * Ingests live Fyers Option Chain quotes (spot, VIX, and all CE/PE strikes) into the quote cache
-   * as authoritative FYERS_LIVE quotes and pushes updates to connected WebSocket listeners.
+   * Ingests live Broker Option Chain quotes (spot, VIX, and all CE/PE strikes) into the quote cache
+   * as authoritative live quotes and pushes updates to connected WebSocket listeners.
    */
   ingestLiveOptionChain(chain: OptionChainResponse, meta?: LiveOptionChainMeta): void {
     const now = Date.now();
     const updated: QuoteTick[] = [];
+    const feedTag: QuoteTick['feedSource'] =
+      chain.feedSource === 'UPSTOX_LIVE' ? 'UPSTOX_LIVE' : 'FYERS_LIVE';
+    const isLiveSource = (src?: QuoteTick['feedSource']) =>
+      src === 'FYERS_LIVE' || src === 'UPSTOX_LIVE';
 
     if (chain.spotSymbol && chain.spotLtp > 0) {
       const existingSpot = this.quotes.get(chain.spotSymbol);
@@ -175,19 +217,17 @@ class MarketEngine {
       const spotTick: QuoteTick = {
         symbol: chain.spotSymbol,
         ltp: chain.spotLtp,
-        open: existingSpot?.feedSource === 'FYERS_LIVE' ? existingSpot.open : prevClose,
-        high:
-          existingSpot?.feedSource === 'FYERS_LIVE'
-            ? Math.max(existingSpot.high, chain.spotLtp)
-            : chain.spotLtp,
-        low:
-          existingSpot?.feedSource === 'FYERS_LIVE'
-            ? Math.min(existingSpot.low, chain.spotLtp)
-            : chain.spotLtp,
+        open: isLiveSource(existingSpot?.feedSource) ? existingSpot!.open : prevClose,
+        high: isLiveSource(existingSpot?.feedSource)
+          ? Math.max(existingSpot!.high, chain.spotLtp)
+          : chain.spotLtp,
+        low: isLiveSource(existingSpot?.feedSource)
+          ? Math.min(existingSpot!.low, chain.spotLtp)
+          : chain.spotLtp,
         prevClose,
         change: Number(change.toFixed(2)),
         changePct: Number(changePct.toFixed(2)),
-        volume: existingSpot?.feedSource === 'FYERS_LIVE' ? existingSpot.volume : 0,
+        volume: isLiveSource(existingSpot?.feedSource) ? existingSpot!.volume : 0,
         oi: 0,
         oiChange: 0,
         vwap: chain.spotLtp,
@@ -196,7 +236,7 @@ class MarketEngine {
         bids: [],
         asks: [],
         timestamp: now,
-        feedSource: 'FYERS_LIVE',
+        feedSource: feedTag,
       };
       this.quotes.set(chain.spotSymbol, spotTick);
       this.appendToLiveCandle(chain.spotSymbol, chain.spotLtp, 0);
@@ -224,7 +264,7 @@ class MarketEngine {
         bids: [],
         asks: [],
         timestamp: now,
-        feedSource: 'FYERS_LIVE',
+        feedSource: feedTag,
       };
       this.quotes.set(vixSym, vixTick);
       updated.push({ ...vixTick });
@@ -239,23 +279,22 @@ class MarketEngine {
         const prevClose =
           leg.changePct !== 0 && ltp > 0
             ? Number((ltp / (1 + leg.changePct / 100)).toFixed(2))
-            : existing?.feedSource === 'FYERS_LIVE'
-              ? existing.prevClose
+            : isLiveSource(existing?.feedSource)
+              ? existing!.prevClose
               : ltp;
         const change = Number((ltp - prevClose).toFixed(2));
-        // Preserve real 5-level exchange depth from /data/depth only — never fabricate placeholder quantities
+        // Preserve real 5-level exchange depth only — never fabricate placeholder quantities
         const bids: DepthLevel[] = existing?.bids ?? [];
         const asks: DepthLevel[] = existing?.asks ?? [];
 
         const tick: QuoteTick = {
           symbol: sym,
           ltp,
-          open: existing?.feedSource === 'FYERS_LIVE' ? existing.open : prevClose,
-          high:
-            existing?.feedSource === 'FYERS_LIVE' ? Math.max(existing.high, ltp) : ltp,
+          open: isLiveSource(existing?.feedSource) ? existing!.open : prevClose,
+          high: isLiveSource(existing?.feedSource) ? Math.max(existing!.high, ltp) : ltp,
           low:
-            existing?.feedSource === 'FYERS_LIVE' && existing.low > 0
-              ? Math.min(existing.low, ltp)
+            isLiveSource(existing?.feedSource) && existing!.low > 0
+              ? Math.min(existing!.low, ltp)
               : ltp,
           prevClose,
           change,
@@ -263,7 +302,7 @@ class MarketEngine {
           volume: leg.volume,
           oi: leg.oi,
           oiChange: leg.oiChange,
-          vwap: existing?.feedSource === 'FYERS_LIVE' ? existing.vwap : ltp,
+          vwap: isLiveSource(existing?.feedSource) ? existing!.vwap : ltp,
           bid: leg.bid,
           ask: leg.ask,
           bids,
@@ -278,7 +317,7 @@ class MarketEngine {
           theta: leg.theta,
           vega: leg.vega,
           timestamp: now,
-          feedSource: 'FYERS_LIVE',
+          feedSource: feedTag,
         };
         this.quotes.set(sym, tick);
         if (ltp > 0) this.appendToLiveCandle(sym, ltp, 0);
@@ -355,17 +394,18 @@ class MarketEngine {
   async getCandles(
     symbol: string,
     timeframe: '1m' | '3m' | '5m' | '15m' | '1D',
-    fyersUserId?: string,
+    liveUserId?: string,
+    provider: LiveFeedProvider = 'FYERS',
   ): Promise<
-    | { ok: true; candles: CandleBar[]; feedSource: 'FYERS_LIVE' }
+    | { ok: true; candles: CandleBar[]; feedSource: 'FYERS_LIVE' | 'UPSTOX_LIVE' }
     | { ok: false; statusCode: number; error: string }
   > {
     const sym = symbol.toUpperCase();
-    if (!fyersUserId) {
+    if (!liveUserId) {
       return {
         ok: false,
         statusCode: 503,
-        error: 'Fyers is not connected. Connect your Fyers account to load live charts.',
+        error: 'Live broker is not connected. Connect Fyers or Upstox to load live charts.',
       };
     }
 
@@ -376,14 +416,21 @@ class MarketEngine {
       '15m': '15',
       '1D': 'D',
     };
-    const live = await fetchFyersLiveHistory(fyersUserId, sym, resMap[timeframe]);
+    const live =
+      provider === 'UPSTOX'
+        ? await fetchUpstoxLiveHistory(liveUserId, sym, resMap[timeframe])
+        : await fetchFyersLiveHistory(liveUserId, sym, resMap[timeframe]);
     if (!live.ok) {
       return live;
     }
 
     const key = `${sym}::${timeframe}`;
     this.candleCache.set(key, live.candles);
-    return { ok: true, candles: live.candles, feedSource: 'FYERS_LIVE' };
+    return {
+      ok: true,
+      candles: live.candles,
+      feedSource: provider === 'UPSTOX' ? 'UPSTOX_LIVE' : 'FYERS_LIVE',
+    };
   }
 }
 

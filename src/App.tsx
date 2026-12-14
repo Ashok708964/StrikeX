@@ -469,10 +469,11 @@ export default function App() {
   };
 
   const handleSwitchMode = (target: TradingMode) => {
+    const activeBrokerName = snapshot?.brokerStatus.brokerName || 'Broker';
     if (target === mode) return;
     if (target === 'PAPER') {
       setMode('PAPER');
-      notify('Switched to PAPER mode (live Fyers prices).', 'info');
+      notify(`Switched to PAPER mode (live ${activeBrokerName} prices).`, 'info');
       return;
     }
     if (!snapshot?.brokerStatus.connected || !snapshot.safetyLimits.liveModeUnlockedAt) {
@@ -484,7 +485,10 @@ export default function App() {
       .reconcileFyers()
       .then((res) => setSnapshot(res.snapshot))
       .catch(() => void loadSnapshot('LIVE'));
-    notify('LIVE Fyers real-money mode active. All submissions require explicit confirmation.', 'error');
+    notify(
+      `LIVE ${activeBrokerName} real-money mode active. All submissions require explicit confirmation.`,
+      'error',
+    );
   };
 
   const handleToggleWidget = (key: keyof VisibleWidgets) => {
@@ -583,7 +587,10 @@ export default function App() {
           bracket: s.bracket,
         });
         setSnapshot(res.snapshot);
-        notify(`LIVE Fyers order submitted for ${formatShortSymbol(s.symbol)}.`, 'success');
+        notify(
+          `LIVE ${snapshot?.brokerStatus.brokerName || 'Broker'} order submitted for ${formatShortSymbol(s.symbol)}.`,
+          'success',
+        );
       } else if (pendingLiveReview.kind === 'BASKET' && pendingLiveReview.basket) {
         const res = await api.executeBasket({
           mode: 'LIVE',
@@ -599,7 +606,12 @@ export default function App() {
       }
       setPendingLiveReview(null);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'LIVE Fyers submission failed.', 'error');
+      notify(
+        err instanceof Error
+          ? err.message
+          : `LIVE ${snapshot?.brokerStatus.brokerName || 'Broker'} submission failed.`,
+        'error',
+      );
     } finally {
       setLiveSubmitting(false);
     }

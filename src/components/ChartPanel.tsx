@@ -136,7 +136,7 @@ export function ChartPanel({
   const customLinesRef = useRef<IPriceLine[]>([]);
   const lastBarRef = useRef<CandleBar | null>(null);
 
-  const [feedSource, setFeedSource] = useState<'FYERS_LIVE' | 'PAPER_SIMULATED'>('FYERS_LIVE');
+  const [feedSource, setFeedSource] = useState<'FYERS_LIVE' | 'UPSTOX_LIVE' | 'PAPER_SIMULATED'>('FYERS_LIVE');
   const [showVwap, setShowVwap] = useState(variant === 'compact');
   const [showOverlays, setShowOverlays] = useState(true);
   const [loading, setLoading] = useState(false);

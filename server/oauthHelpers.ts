@@ -42,6 +42,10 @@ export function getBrokerRedirectUri(brokerSlug: string): string {
   if (brokerSlug === 'fyers') {
     return getFyersRedirectUri('/auth/callback');
   }
+  if (brokerSlug === 'upstox') {
+    const override = process.env['UPSTOX_REDIRECT_URI']?.trim();
+    if (override) return override;
+  }
   return `${getAppUrl()}/auth/callback/${brokerSlug}`;
 }
 
@@ -92,6 +96,36 @@ export function consumeFyersOAuthState(
   return match ? { valid: true, userId: entry.userId, broker: entry.broker } : { valid: false };
 }
 
+export function extractAuthCodeInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.includes('auth_code=') || trimmed.includes('request_token=')) {
+    try {
+      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://callback.local/?${trimmed.replace(/^\?/, '')}`);
+      const extracted =
+        parsed.searchParams.get('auth_code') ||
+        parsed.searchParams.get('request_token') ||
+        parsed.searchParams.get('RequestToken') ||
+        parsed.searchParams.get('code');
+      if (extracted && extracted.trim()) {
+        return extracted.trim();
+      }
+    } catch {
+      // Fall back to raw trimmed token
+    }
+  }
+  return trimmed;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export function renderOAuthCallbackHtml(
   success: boolean,
   message?: string,
@@ -107,10 +141,13 @@ export function renderOAuthCallbackHtml(
         error: message || `${brokerLabel} authentication failed`,
       };
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
-  const safeLabel = brokerLabel.replace(/[<>&"']/g, '');
+  const safeLabel = escapeHtml(brokerLabel);
+  const safeDetail = message ? escapeHtml(message) : '';
   const statusText = success
     ? `${safeLabel} broker session verified. This window will close automatically.`
-    : `${safeLabel} authentication failed. You can close this window and retry.`;
+    : safeDetail
+      ? `${safeLabel} authentication failed: ${safeDetail}`
+      : `${safeLabel} authentication failed. You can close this window and retry.`;
 
   return `<!doctype html>
 <html>
@@ -121,7 +158,7 @@ export function renderOAuthCallbackHtml(
       body { background:#ffffff; color:#0f172a; font-family:system-ui,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; }
       .box { border:1px solid #e2e8f0; background:#f8fafc; padding:24px 28px; border-radius:12px; max-width:420px; text-align:center; }
       h2 { margin:0 0 8px; font-size:17px; color:${success ? '#047857' : '#be123c'}; }
-      p { font-size:13px; line-height:1.5; color:#475569; margin:0 0 16px; }
+      p { font-size:13px; line-height:1.5; color:#475569; margin:0 0 16px; word-break:break-word; }
       button { padding:8px 18px; border:0; border-radius:8px; background:#4f46e5; color:#fff; font-weight:600; font-size:13px; cursor:pointer; }
     </style>
   </head>
@@ -134,6 +171,7 @@ export function renderOAuthCallbackHtml(
     <script>
       (function () {
         var msg = ${safeJson};
+        var isSuccess = ${success ? 'true' : 'false'};
         try {
           if (typeof BroadcastChannel !== 'undefined') {
             var ch = new BroadcastChannel('strikex_oauth_channel');
@@ -149,9 +187,11 @@ export function renderOAuthCallbackHtml(
             }
           }
         } catch (e) {}
-        try {
-          window.close();
-        } catch (e) {}
+        if (isSuccess) {
+          try {
+            window.close();
+          } catch (e) {}
+        }
       })();
     </script>
   </body>

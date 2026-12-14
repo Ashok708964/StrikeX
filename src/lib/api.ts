@@ -98,7 +98,7 @@ export const api = {
     }>('/api/instruments/sync-master', { method: 'POST' }),
 
   getCandles: (symbol: string, tf: '1m' | '3m' | '5m' | '15m' | '1D') =>
-    apiFetch<{ candles: CandleBar[]; feedSource: 'FYERS_LIVE' | 'PAPER_SIMULATED' }>(
+    apiFetch<{ candles: CandleBar[]; feedSource: 'FYERS_LIVE' | 'UPSTOX_LIVE' | 'PAPER_SIMULATED' }>(
       `/api/market/candles?symbol=${encodeURIComponent(symbol)}&tf=${tf}`,
     ),
 

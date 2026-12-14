@@ -8,6 +8,11 @@ import { decryptSecret, encryptSecret, maskCredential, sha256Hex } from './crypt
 import { appendAuditLog, db } from './db.ts';
 import { getBrokerRedirectUri } from './oauthHelpers.ts';
 import { getInstrument } from './symbolMaster.ts';
+import {
+  registerUpstoxInstrumentKey,
+  resolveSymbolFromUpstoxKey,
+  resolveUpstoxInstrumentKey,
+} from './upstoxClient.ts';
 
 export interface BrokerMetadata {
   id: BrokerId;
@@ -834,6 +839,7 @@ export async function authenticateNonFyersBroker(params: {
         {
           method: 'POST',
           headers: {
+            Accept: 'application/json',
             'Api-Version': '2.0',
             'Content-Type': 'application/x-www-form-urlencoded',
           },
@@ -1062,7 +1068,7 @@ export async function checkNonFyersHealthAndFunds(
       }
     }
   } else if (broker === 'UPSTOX') {
-    const authHeaders = { 'Api-Version': '2.0', Authorization: `Bearer ${token}` };
+    const authHeaders = { Accept: 'application/json', 'Api-Version': '2.0', Authorization: `Bearer ${token}` };
     const [prof, funds] = await Promise.all([
       brokerHttpFetch<{ data?: { user_id?: string; user_name?: string } }>(
         userId,
@@ -1286,20 +1292,25 @@ export async function placeLiveNonFyersOrder(
       'https://api-hft.upstox.com/v2/order/place',
       {
         method: 'POST',
-        headers: { 'Api-Version': '2.0', Authorization: `Bearer ${token}` },
-        body: {
-          quantity: order.qty,
-          product: mapUpstoxProduct(order.product),
-          validity: 'DAY',
-          price: order.orderType === 'LIMIT' || order.orderType === 'SL-L' ? order.price : 0,
-          tag: order.orderTag.slice(0, 20),
-          instrument_token: `${mapDhanSegment(order)}|${tradingSymbol}`,
-          order_type: mapUpstoxOrderType(order.orderType),
-          transaction_type: order.side,
-          disclosed_quantity: 0,
-          trigger_price: order.orderType === 'SL-M' || order.orderType === 'SL-L' ? order.triggerPrice : 0,
-          is_amo: false,
-        },
+          headers: {
+            Accept: 'application/json',
+            'Api-Version': '2.0',
+            Authorization: `Bearer ${token}`,
+          },
+          body: {
+            quantity: order.qty,
+            product: mapUpstoxProduct(order.product),
+            validity: 'DAY',
+            price: order.orderType === 'LIMIT' || order.orderType === 'SL-L' ? order.price : 0,
+            tag: order.orderTag.slice(0, 20),
+            instrument_token:
+              resolveUpstoxInstrumentKey(order.symbol) ?? `${mapDhanSegment(order)}|${tradingSymbol}`,
+            order_type: mapUpstoxOrderType(order.orderType),
+            transaction_type: order.side,
+            disclosed_quantity: 0,
+            trigger_price: order.orderType === 'SL-M' || order.orderType === 'SL-L' ? order.triggerPrice : 0,
+            is_amo: false,
+          },
       },
     );
     if (res.ok && res.data.data?.order_id) {
@@ -1472,11 +1483,12 @@ export async function modifyLiveNonFyersOrder(
   if (broker === 'UPSTOX') {
     const res = await brokerHttpFetch(userId, 'UPSTOX', 'https://api-hft.upstox.com/v2/order/modify', {
       method: 'PUT',
-      headers: { 'Api-Version': '2.0', Authorization: `Bearer ${token}` },
+      headers: { Accept: 'application/json', 'Api-Version': '2.0', Authorization: `Bearer ${token}` },
       body: {
         order_id: brokerOrderId,
         order_type: mapUpstoxOrderType(updates.orderType),
         quantity: updates.qty,
+        disclosed_quantity: 0,
         price: updates.price ?? 0,
         trigger_price: updates.triggerPrice ?? 0,
         validity: 'DAY',
@@ -1576,7 +1588,7 @@ export async function cancelLiveNonFyersOrder(
       userId,
       'UPSTOX',
       `https://api-hft.upstox.com/v2/order/cancel?order_id=${encodeURIComponent(brokerOrderId)}`,
-      { method: 'DELETE', headers: { 'Api-Version': '2.0', Authorization: `Bearer ${token}` } },
+      { method: 'DELETE', headers: { Accept: 'application/json', 'Api-Version': '2.0', Authorization: `Bearer ${token}` } },
     );
     return res.ok ? { ok: true } : { ok: false, error: res.error };
   }
@@ -1630,6 +1642,14 @@ export async function reconcileNonFyersLiveState(
   reconciledOrders: number;
   reconciledPositions: number;
   reconciledTrades: number;
+  fillDeltas?: Array<{
+    orderId: string;
+    symbol: string;
+    bracketGroupId: string;
+    bracketRole: OrderRecord['bracketRole'];
+    deltaQty: number;
+    fillPrice: number;
+  }>;
   error?: string;
 }> {
   const { token } = getEffectiveAccessToken(userId, broker);
@@ -1646,6 +1666,7 @@ export async function reconcileNonFyersLiveState(
   const now = Date.now();
   let rawOrders: Array<Record<string, unknown>> = [];
   let rawPositions: Array<Record<string, unknown>> = [];
+  let reconciledTrades = 0;
 
   if (broker === 'DHAN') {
     const cid = envStr('DHAN_CLIENT_ID');
@@ -1672,16 +1693,61 @@ export async function reconcileNonFyersLiveState(
     if (oRes.ok && Array.isArray(oRes.data.data)) rawOrders = oRes.data.data;
     if (pRes.ok && Array.isArray(pRes.data.data?.net)) rawPositions = pRes.data.data.net;
   } else if (broker === 'UPSTOX') {
-    const headers = { 'Api-Version': '2.0', Authorization: `Bearer ${token}` };
-    const [oRes, pRes] = await Promise.all([
+    const headers = { Accept: 'application/json', 'Api-Version': '2.0', Authorization: `Bearer ${token}` };
+    const [oRes, pRes, tRes] = await Promise.all([
       brokerHttpFetch<{ data?: Array<Record<string, unknown>> }>(userId, 'UPSTOX', 'https://api.upstox.com/v2/order/retrieve-all', { headers }),
       brokerHttpFetch<{ data?: Array<Record<string, unknown>> }>(userId, 'UPSTOX', 'https://api.upstox.com/v2/portfolio/short-term-positions', { headers }),
+      brokerHttpFetch<{ data?: Array<Record<string, unknown>> }>(userId, 'UPSTOX', 'https://api.upstox.com/v2/order/trades/get-trades-for-day', { headers }),
     ]);
     if (!oRes.ok && !pRes.ok) {
       return { ok: false, reconciledOrders: 0, reconciledPositions: 0, reconciledTrades: 0, error: oRes.error };
     }
     if (oRes.ok && Array.isArray(oRes.data.data)) rawOrders = oRes.data.data;
     if (pRes.ok && Array.isArray(pRes.data.data)) rawPositions = pRes.data.data;
+    if (tRes.ok && Array.isArray(tRes.data.data)) {
+      for (const bt of tRes.data.data) {
+        const tradeId = String(bt['trade_id'] ?? bt['exchange_order_id'] ?? '');
+        const orderId = String(bt['order_id'] ?? '');
+        const instToken = String(bt['instrument_token'] ?? '');
+        const rawSym = String(bt['trading_symbol'] ?? bt['tradingsymbol'] ?? '');
+        const exchRaw = String(bt['exchange'] ?? 'NSE').toUpperCase();
+        const exchange: OrderRecord['exchange'] = exchRaw.includes('B') && !exchRaw.includes('N') ? 'BSE' : 'NSE';
+        const mappedSym =
+          (instToken ? resolveSymbolFromUpstoxKey(instToken) : null) ||
+          (rawSym.includes(':') ? rawSym : rawSym ? `${exchange}:${rawSym}` : '');
+        if (mappedSym && instToken) {
+          registerUpstoxInstrumentKey(mappedSym, instToken);
+        }
+        const qty = Number(bt['quantity'] ?? 0);
+        const price = Number(bt['average_price'] ?? bt['price'] ?? 0);
+        if (!tradeId || !mappedSym || !(qty > 0)) continue;
+        const side = String(bt['transaction_type'] ?? 'BUY').toUpperCase().startsWith('S') ? 'SELL' : 'BUY';
+        const productRaw = String(bt['product'] ?? 'I').toUpperCase();
+        const product = productRaw === 'I' || productRaw.includes('INTRA') ? 'INTRADAY' : 'MARGIN';
+        const executedAt =
+          typeof bt['exchange_timestamp'] === 'string' && Number.isFinite(Date.parse(bt['exchange_timestamp']))
+            ? Date.parse(bt['exchange_timestamp'])
+            : now;
+        db.prepare(
+          `INSERT OR IGNORE INTO trades (
+             id, user_id, mode, order_id, broker_trade_id, symbol, exchange, side, product, qty, price, slippage, charges, executed_at
+           ) VALUES (?, ?, 'LIVE', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+        ).run(
+          `trd-upstox-${tradeId}`,
+          userId,
+          orderId || `upstox-${tradeId}`,
+          tradeId,
+          mappedSym,
+          exchange,
+          side,
+          product,
+          qty,
+          price,
+          executedAt,
+        );
+        reconciledTrades++;
+      }
+    }
   } else if (broker === 'ANGELONE') {
     const apiKey = envStr('ANGELONE_API_KEY');
     const headers = {
@@ -1739,6 +1805,14 @@ export async function reconcileNonFyersLiveState(
   }
 
   let reconciledOrders = 0;
+  const fillDeltas: Array<{
+    orderId: string;
+    symbol: string;
+    bracketGroupId: string;
+    bracketRole: OrderRecord['bracketRole'];
+    deltaQty: number;
+    fillPrice: number;
+  }> = [];
   for (const bo of rawOrders) {
     const brokerId = String(
       bo['orderId'] ?? bo['order_id'] ?? bo['orderid'] ?? bo['BrokerOrderId'] ?? '',
@@ -1747,10 +1821,16 @@ export async function reconcileNonFyersLiveState(
     const tag = String(
       bo['correlationId'] ?? bo['tag'] ?? bo['ordertag'] ?? bo['RemoteOrderID'] ?? `${broker.slice(0, 2)}${brokerId.slice(-10)}`,
     );
-    const rawSym = String(bo['tradingSymbol'] ?? bo['tradingsymbol'] ?? bo['ScripName'] ?? '');
+    const rawSym = String(bo['trading_symbol'] ?? bo['tradingSymbol'] ?? bo['tradingsymbol'] ?? bo['ScripName'] ?? '');
+    const instToken = String(bo['instrument_token'] ?? '');
     const exchRaw = String(bo['exchange'] ?? bo['exchangeSegment'] ?? 'NSE').toUpperCase();
     const exchange: OrderRecord['exchange'] = exchRaw.includes('B') && !exchRaw.includes('N') ? 'BSE' : 'NSE';
-    const symbol = rawSym.includes(':') ? rawSym : `${exchange}:${rawSym}`;
+    const symbol =
+      (instToken ? resolveSymbolFromUpstoxKey(instToken) : null) ||
+      (rawSym.includes(':') ? rawSym : `${exchange}:${rawSym}`);
+    if (broker === 'UPSTOX' && symbol && instToken) {
+      registerUpstoxInstrumentKey(symbol, instToken);
+    }
     const inst = getInstrument(symbol);
     const status = mapNormalizedStatus(
       String(bo['orderStatus'] ?? bo['status'] ?? bo['orderstatus'] ?? bo['OrderStatus'] ?? 'OPEN'),
@@ -1760,16 +1840,37 @@ export async function reconcileNonFyersLiveState(
     const avgPrice = Number(bo['averageTradedPrice'] ?? bo['average_price'] ?? bo['averageprice'] ?? 0);
 
     const existing = db
-      .prepare(`SELECT id FROM orders WHERE user_id = ? AND (broker_order_id = ? OR order_tag = ?)`)
-      .get(userId, brokerId, tag) as { id: string } | undefined;
+      .prepare(
+        `SELECT id, filled_qty, bracket_group_id, bracket_role, symbol FROM orders WHERE user_id = ? AND (broker_order_id = ? OR order_tag = ?)`,
+      )
+      .get(userId, brokerId, tag) as
+      | {
+          id: string;
+          filled_qty: number;
+          bracket_group_id: string | null;
+          bracket_role: OrderRecord['bracketRole'];
+          symbol: string;
+        }
+      | undefined;
 
     if (existing) {
+      const prevFilled = Number(existing.filled_qty || 0);
       db.prepare(
         `UPDATE orders
          SET broker_order_id = ?, filled_qty = ?, avg_fill_price = ?, status = ?,
              intent_status = 'BROKER_CONFIRMED', updated_at = ?
          WHERE id = ?`,
       ).run(brokerId, filledQty, avgPrice, status, now, existing.id);
+      if (existing.bracket_group_id && filledQty > prevFilled) {
+        fillDeltas.push({
+          orderId: existing.id,
+          symbol: existing.symbol || symbol,
+          bracketGroupId: existing.bracket_group_id,
+          bracketRole: existing.bracket_role,
+          deltaQty: filledQty - prevFilled,
+          fillPrice: avgPrice,
+        });
+      }
     } else if (rawSym) {
       db.prepare(
         `INSERT OR IGNORE INTO orders (
@@ -1804,11 +1905,17 @@ export async function reconcileNonFyersLiveState(
 
   let reconciledPositions = 0;
   for (const bp of rawPositions) {
-    const rawSym = String(bp['tradingSymbol'] ?? bp['tradingsymbol'] ?? bp['ScripName'] ?? '');
+    const rawSym = String(bp['trading_symbol'] ?? bp['tradingSymbol'] ?? bp['tradingsymbol'] ?? bp['ScripName'] ?? '');
+    const instToken = String(bp['instrument_token'] ?? '');
     if (!rawSym) continue;
     const exchRaw = String(bp['exchange'] ?? bp['exchangeSegment'] ?? 'NSE').toUpperCase();
     const exchange: OrderRecord['exchange'] = exchRaw.includes('B') && !exchRaw.includes('N') ? 'BSE' : 'NSE';
-    const symbol = rawSym.includes(':') ? rawSym : `${exchange}:${rawSym}`;
+    const symbol =
+      (instToken ? resolveSymbolFromUpstoxKey(instToken) : null) ||
+      (rawSym.includes(':') ? rawSym : `${exchange}:${rawSym}`);
+    if (broker === 'UPSTOX' && symbol && instToken) {
+      registerUpstoxInstrumentKey(symbol, instToken);
+    }
     const productRaw = String(bp['productType'] ?? bp['product'] ?? bp['producttype'] ?? 'INTRADAY').toUpperCase();
     const product = productRaw.includes('INTRA') || productRaw === 'MIS' || productRaw === 'I' ? 'INTRADAY' : 'MARGIN';
     const netQty = Number(bp['netQty'] ?? bp['quantity'] ?? bp['netqty'] ?? bp['NetQty'] ?? 0);
@@ -1863,8 +1970,8 @@ export async function reconcileNonFyersLiveState(
     userId,
     mode: 'LIVE',
     eventType: 'BROKER_RECONCILED',
-    summary: `Reconciled ${BROKER_METADATA[broker].name} live state: ${reconciledOrders} orders, ${reconciledPositions} positions.`,
+    summary: `Reconciled ${BROKER_METADATA[broker].name} live state: ${reconciledOrders} orders, ${reconciledPositions} positions, ${reconciledTrades} trades.`,
   });
 
-  return { ok: true, reconciledOrders, reconciledPositions, reconciledTrades: 0 };
+  return { ok: true, reconciledOrders, reconciledPositions, reconciledTrades, fillDeltas };
 }

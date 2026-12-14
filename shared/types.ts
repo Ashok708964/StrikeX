@@ -72,7 +72,7 @@ export interface QuoteTick {
   theta?: number;
   vega?: number;
   timestamp: number;
-  feedSource: 'FYERS_LIVE' | 'PAPER_SIMULATED';
+  feedSource: 'FYERS_LIVE' | 'UPSTOX_LIVE' | 'PAPER_SIMULATED';
 }
 
 export interface CandleBar {
@@ -130,7 +130,7 @@ export interface OptionChainResponse {
   freezeQty: number;
   pcr: number;
   maxPain: number;
-  feedSource: 'FYERS_LIVE' | 'PAPER_SIMULATED';
+  feedSource: 'FYERS_LIVE' | 'UPSTOX_LIVE' | 'PAPER_SIMULATED';
   rows: OptionChainRow[];
 }
 

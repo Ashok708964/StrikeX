@@ -169,7 +169,19 @@ export function BrokerConnectionModal({
     }
   };
 
+  const cancelOAuthWait = () => {
+    stopPolling();
+    try {
+      popupRef.current?.close();
+    } catch {
+      // ignore
+    }
+    popupRef.current = null;
+    setConnecting(false);
+  };
+
   const handleBackendConnect = async () => {
+    cancelOAuthWait();
     setError(null);
     setBusy(true);
     try {
@@ -289,6 +301,9 @@ export function BrokerConnectionModal({
                   <Copy className="w-3.5 h-3.5" />
                 </button>
               </div>
+              <p className="text-[10px] text-slate-400 leading-relaxed">
+                Ensure your {brokerStatus.brokerName} Developer Portal Redirect URL matches this exact URL (published URLs differ from preview URLs).
+              </p>
             </div>
           )}
 
@@ -302,19 +317,30 @@ export function BrokerConnectionModal({
               </div>
               <div className="flex items-center gap-2">
                 {brokerStatus.authFlow === 'OAUTH_DAILY' && (
-                  <button
-                    type="button"
-                    disabled={connecting || !brokerStatus.hasAppCredentials}
-                    onClick={handleLaunchOAuth}
-                    className="px-3.5 py-1.5 text-xs font-semibold rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>
-                      {connecting
-                        ? `Waiting for ${brokerStatus.brokerName}...`
-                        : `Login via ${brokerStatus.brokerName} OAuth`}
-                    </span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={connecting || !brokerStatus.hasAppCredentials}
+                      onClick={handleLaunchOAuth}
+                      className="px-3.5 py-1.5 text-xs font-semibold rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>
+                        {connecting
+                          ? `Waiting for ${brokerStatus.brokerName}...`
+                          : `Login via ${brokerStatus.brokerName} OAuth`}
+                      </span>
+                    </button>
+                    {connecting && (
+                      <button
+                        type="button"
+                        onClick={cancelOAuthWait}
+                        className="px-2.5 py-1.5 text-xs font-semibold rounded border border-[#2B3A55] text-slate-300 hover:text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </>
                 )}
                 <button
                   type="button"
@@ -346,7 +372,7 @@ export function BrokerConnectionModal({
                   type="text"
                   value={manualAuthCode}
                   onChange={(e) => setManualAuthCode(e.target.value)}
-                  placeholder={`Or paste ${brokerStatus.brokerName} auth_code / request_token for server-side exchange...`}
+                  placeholder={`Or paste ${brokerStatus.brokerName} auth_code / full redirected callback URL...`}
                   className="flex-1 px-2.5 py-1.5 font-mono text-xs bg-[#090D14] border border-[#1F2A3C] rounded text-slate-100"
                 />
                 <button
@@ -641,7 +667,9 @@ export function LiveOrderReviewModal({
         <div className="px-5 py-3 bg-rose-950/90 border-b border-rose-700 flex items-center justify-between">
           <div className="flex items-center gap-2 text-rose-100">
             <Lock className="w-4 h-4 text-rose-300" />
-            <h2 className="text-sm font-bold">LIVE Fyers Order Review — Real Money</h2>
+            <h2 className="text-sm font-bold">
+              LIVE {brokerStatus.brokerName} Order Review — Real Money
+            </h2>
           </div>
           <button type="button" onClick={onCancel} className="text-rose-200 hover:text-white cursor-pointer">
             <X className="w-4 h-4" />
@@ -691,9 +719,11 @@ export function LiveOrderReviewModal({
                   </strong>
                 </div>
                 <div>
-                  <span className="text-[10px] text-slate-400 block">Fyers Client · Session</span>
+                  <span className="text-[10px] text-slate-400 block">
+                    {brokerStatus.brokerName} Client · Session
+                  </span>
                   <strong className="text-slate-200">
-                    {brokerStatus.clientId || 'FYERS'} · {safetyLimits.sessionOrderCountLive}/
+                    {brokerStatus.clientId || brokerStatus.broker} · {safetyLimits.sessionOrderCountLive}/
                     {safetyLimits.maxOrdersPerSession}
                   </strong>
                 </div>
@@ -716,7 +746,8 @@ export function LiveOrderReviewModal({
           {pending.kind === 'BASKET' && pending.basket && (
             <div className="space-y-2">
               <div className="text-slate-200 font-semibold">
-                Confirm LIVE execution of {pending.basket.legs.length} basket leg(s) on Fyers:
+                Confirm LIVE execution of {pending.basket.legs.length} basket leg(s) on{' '}
+                {brokerStatus.brokerName}:
               </div>
               <div className="max-h-48 overflow-y-auto space-y-1 font-mono text-[11px]">
                 {pending.basket.legs.map((l) => (
@@ -740,7 +771,8 @@ export function LiveOrderReviewModal({
           )}
 
           <p className="text-[11px] text-slate-400 leading-relaxed">
-            If the broker returns an ambiguous network response, StrikeX will reconcile your Fyers orderbook using the idempotent order tag rather than blindly retrying.
+            If the broker returns an ambiguous network response, StrikeX will reconcile your{' '}
+            {brokerStatus.brokerName} orderbook using the idempotent order tag rather than blindly retrying.
           </p>
 
           <div className="flex justify-end gap-2 pt-2">
@@ -759,7 +791,9 @@ export function LiveOrderReviewModal({
               className="px-4 py-2 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white font-bold flex items-center gap-1.5 cursor-pointer"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>{submitting ? 'Routing to Fyers...' : 'Confirm & Route LIVE Order'}</span>
+              <span>
+                {submitting ? `Routing to ${brokerStatus.brokerName}...` : 'Confirm & Route LIVE Order'}
+              </span>
             </button>
           </div>
         </div>

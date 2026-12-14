@@ -108,8 +108,13 @@ export async function submitOrder(input: SubmitOrderInput): Promise<{
   let quote = marketEngine.getQuote(input.symbol);
   if (!quote || !(quote.ltp > 0) || Date.now() - quote.timestamp > 5000) {
     const activeBroker = getActiveBrokerStatus(input.userId);
-    if (activeBroker.broker === 'FYERS' && activeBroker.connected) {
-      await marketEngine.overlayFyersLiveFeed(input.userId, [input.symbol], input.symbol).catch(() => {});
+    if (
+      activeBroker.connected &&
+      (activeBroker.broker === 'FYERS' || activeBroker.broker === 'UPSTOX')
+    ) {
+      await marketEngine
+        .overlayBrokerLiveFeed(input.userId, activeBroker.broker, [input.symbol], input.symbol)
+        .catch(() => {});
       quote = marketEngine.getQuote(input.symbol);
     }
   }
@@ -119,7 +124,7 @@ export async function submitOrder(input: SubmitOrderInput): Promise<{
       ok: false,
       orders: [],
       errors: [
-        `Live Fyers quote unavailable for ${input.symbol}. Connect Fyers to trade paper orders on live market prices.`,
+        `Live market quote unavailable for ${input.symbol}. Connect Fyers or Upstox to trade paper orders on live prices.`,
       ],
     };
   }
