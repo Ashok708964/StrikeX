@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import {
   AlertOctagon,
   Briefcase,
+  ChevronDown,
+  Columns3,
   Eye,
   EyeOff,
   LayoutGrid,
@@ -12,6 +14,7 @@ import {
   Plus,
   Search,
   SlidersHorizontal,
+  Sliders,
   Sun,
   Wallet,
   X,
@@ -52,8 +55,12 @@ interface TopTerminalBarProps {
   activeWorkspaceId: string;
   visibleWidgets: VisibleWidgets;
   brokerStatus: BrokerStatus;
+  liveFeedConnected?: boolean;
+  liveFeedProvider?: 'FYERS' | 'UPSTOX' | null;
   safetyLimits: SafetyLimits;
   wsState: 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED';
+  lastLiveTickAt?: number;
+  feedError?: string | null;
   onChangeDeskMode: (nextMode: 'STANDARD' | 'SCALPER') => void;
   onToggleTheme: () => void;
   onSelectWorkspace: (id: string) => void;
@@ -66,6 +73,9 @@ interface TopTerminalBarProps {
   onOpenBrokerModal: () => void;
   onOpenSafetyModal: () => void;
   onOpenKillSwitch: () => void;
+  onOpenOrderPresets?: () => void;
+  scalperPresetsActive?: boolean;
+  onEnterScalperProMode?: () => void;
   onBackHome?: () => void;
   onSignOut: () => void;
 }
@@ -83,8 +93,12 @@ export function TopTerminalBar({
   activeWorkspaceId,
   visibleWidgets,
   brokerStatus,
+  liveFeedConnected,
+  liveFeedProvider = null,
   safetyLimits,
   wsState,
+  lastLiveTickAt = 0,
+  feedError = null,
   onChangeDeskMode,
   onToggleTheme,
   onSelectWorkspace,
@@ -97,11 +111,15 @@ export function TopTerminalBar({
   onOpenBrokerModal,
   onOpenSafetyModal,
   onOpenKillSwitch,
+  onOpenOrderPresets,
+  scalperPresetsActive = false,
+  onEnterScalperProMode,
   onBackHome,
   onSignOut,
 }: TopTerminalBarProps) {
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const [widgetMenuOpen, setWidgetMenuOpen] = useState(false);
+  const [fullscreenMenuOpen, setFullscreenMenuOpen] = useState(false);
   const [quickSearch, setQuickSearch] = useState('');
   const [results, setResults] = useState<Instrument[]>([]);
   const [showFunds, setShowFunds] = useState(false);
@@ -132,68 +150,118 @@ export function TopTerminalBar({
 
   return (
     <div className="shrink-0 select-none relative z-30">
-      {/* Row 1: Topmost Bar — [Paper/Live Mode] — [StrikeX Logo] — [Live ClientId · WS: CONNECTED · Orders] */}
-      <div
-        className={`h-8 px-3 grid grid-cols-[1fr_auto_1fr] items-center gap-3 text-[10px] font-mono border-b ${
-          mode === 'LIVE'
-            ? 'bg-rose-700 border-rose-500 text-white'
-            : 'bg-indigo-950/95 border-indigo-800/70 text-indigo-200'
-        }`}
-      >
-        {/* Left: Mode Banner */}
-        <div className="flex items-center gap-2 min-w-0">
-          <strong className="tracking-wide whitespace-nowrap truncate">
-            {mode === 'LIVE'
-              ? `LIVE ${brokerStatus.brokerName.toUpperCase()} EXECUTION`
-              : 'PAPER TRADE MODE — LIVE FYERS DATA'}
-          </strong>
-        </div>
+      {/* Row 1: Topmost Bar — [Paper/Live Mode] — [StrikeX Logo] — [Live ClientId · FEED · WS · Orders] */}
+      {(() => {
+        const feedConnected = liveFeedConnected ?? brokerStatus.connected;
+        const isFeedRecent = lastLiveTickAt > 0 && Date.now() - lastLiveTickAt < 12_000;
+        const feedLabel = !feedConnected
+          ? 'OFFLINE'
+          : feedError
+            ? 'DEGRADED'
+            : isFeedRecent
+              ? 'LIVE'
+              : 'SYNCING';
+        const feedColorClass =
+          feedLabel === 'LIVE'
+            ? 'text-emerald-300'
+            : feedLabel === 'OFFLINE' || feedLabel === 'DEGRADED'
+              ? 'text-rose-300'
+              : 'text-amber-300';
+        const brokerUpper = brokerStatus.brokerName.toUpperCase();
+        const feedProviderUpper = (liveFeedProvider ?? brokerStatus.brokerName).toUpperCase();
+        return (
+          <div
+            className={`h-8 px-3 grid grid-cols-[1fr_auto_1fr] items-center gap-3 text-[10px] font-mono border-b ${
+              mode === 'LIVE'
+                ? 'bg-rose-700 border-rose-500 text-white'
+                : 'bg-indigo-950/95 border-indigo-800/70 text-indigo-200'
+            }`}
+          >
+            {/* Left: Mode Banner */}
+            <div className="flex items-center gap-2 min-w-0">
+              <strong className="tracking-wide whitespace-nowrap truncate">
+                {mode === 'LIVE'
+                  ? `LIVE ${brokerUpper} EXECUTION`
+                  : feedConnected
+                    ? `PAPER TRADE MODE — LIVE ${feedProviderUpper} FEED`
+                    : `PAPER TRADE MODE — ${brokerUpper} DISCONNECTED`}
+              </strong>
+            </div>
 
-        {/* Center: StrikeX Brand Logo (between Paper Trade Mode and Live/WS status) */}
-        <button
-          type="button"
-          onClick={onBackHome}
-          title="Switch Broker"
-          className="flex items-center justify-center shrink-0 hover:opacity-90 transition-opacity cursor-pointer"
-        >
-          <StrikeXLogo size="xs" onDark />
-        </button>
+            {/* Center: StrikeX Brand Logo (between Paper Trade Mode and Live/WS status) */}
+            <button
+              type="button"
+              onClick={onBackHome}
+              title="Switch Broker"
+              className="flex items-center justify-center shrink-0 hover:opacity-90 transition-opacity cursor-pointer"
+            >
+              <StrikeXLogo size="xs" onDark />
+            </button>
 
-        {/* Right: [Live · ClientId] immediately left of [WS: CONNECTED] [Orders] */}
-        <div className="flex items-center justify-end gap-3 shrink-0">
+            {/* Right: [Live · ClientId] [FEED] [WS] [Orders] */}
+            <div className="flex items-center justify-end gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={onOpenBrokerModal}
+                title={feedError || `Manage ${brokerStatus.brokerName} broker connection`}
+                className={`px-2 py-0.5 rounded border text-[10px] font-sans font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                  brokerStatus.connected
+                    ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                    : 'border-white/25 bg-white/10 text-white/90 hover:bg-white/20'
+                }`}
+              >
+                <Link2 className="w-3 h-3 shrink-0" />
+                <span>
+                  {brokerStatus.connected
+                    ? `Live · ${brokerStatus.clientId || brokerStatus.brokerName}`
+                    : `Connect ${brokerStatus.brokerName}`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenBrokerModal}
+                title={feedError || (lastLiveTickAt ? `Last live tick at ${new Date(lastLiveTickAt).toLocaleTimeString()}` : 'Waiting for live market ticks')}
+                className="hidden sm:inline whitespace-nowrap cursor-pointer hover:underline"
+              >
+                FEED: <strong className={feedColorClass}>{feedLabel}</strong>
+              </button>
+
+              <span className="hidden md:inline whitespace-nowrap">
+                WS:{' '}
+                <strong className={wsState === 'CONNECTED' ? 'text-emerald-300' : 'text-amber-300'}>
+                  {wsState}
+                </strong>
+              </span>
+              <span className="hidden lg:inline whitespace-nowrap">
+                Orders:{' '}
+                {mode === 'LIVE'
+                  ? safetyLimits.sessionOrderCountLive
+                  : safetyLimits.sessionOrderCountPaper}
+                /{safetyLimits.maxOrdersPerSession}
+              </span>
+            </div>
+          </div>
+        );
+      })()}
+
+      {feedError && (liveFeedConnected ?? brokerStatus.connected) && (
+        <div className="px-3 py-1 bg-rose-950/90 border-b border-rose-500/40 text-rose-100 text-[11px] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="px-1.5 py-0.5 rounded bg-rose-600/80 text-white font-mono text-[9px] font-bold shrink-0">
+              LIVE FEED ERROR
+            </span>
+            <span className="truncate font-medium">{feedError}</span>
+          </div>
           <button
             type="button"
             onClick={onOpenBrokerModal}
-            title={`Manage ${brokerStatus.brokerName} broker connection`}
-            className={`px-2 py-0.5 rounded border text-[10px] font-sans font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-              brokerStatus.connected
-                ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
-                : 'border-white/25 bg-white/10 text-white/90 hover:bg-white/20'
-            }`}
+            className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-semibold shrink-0 cursor-pointer"
           >
-            <Link2 className="w-3 h-3 shrink-0" />
-            <span>
-              {brokerStatus.connected
-                ? `Live · ${brokerStatus.clientId || brokerStatus.brokerName}`
-                : `Connect ${brokerStatus.brokerName}`}
-            </span>
+            Check Connection
           </button>
-
-          <span className="hidden sm:inline whitespace-nowrap">
-            WS:{' '}
-            <strong className={wsState === 'CONNECTED' ? 'text-emerald-300' : 'text-amber-300'}>
-              {wsState}
-            </strong>
-          </span>
-          <span className="hidden md:inline whitespace-nowrap">
-            Orders:{' '}
-            {mode === 'LIVE'
-              ? safetyLimits.sessionOrderCountLive
-              : safetyLimits.sessionOrderCountPaper}
-            /{safetyLimits.maxOrdersPerSession}
-          </span>
         </div>
-      </div>
+      )}
 
       {/* Row 2: Main Terminal Action Header (Clean spacing, zero overlap) */}
       <header className="h-11 px-2.5 ox-surface border-b ox-border flex items-center justify-between gap-3">
@@ -236,6 +304,24 @@ export function TopTerminalBar({
                   </span>
                   {deskMode === 'SCALPER' && <span className="text-[10px]">Active</span>}
                 </button>
+                {onEnterScalperProMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceMenuOpen(false);
+                      onEnterScalperProMode();
+                    }}
+                    className="w-full flex items-center justify-between px-2 py-1.5 rounded text-xs ox-text hover:bg-purple-500/15 hover:text-purple-500 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5 font-semibold">
+                      <Columns3 className="w-3.5 h-3.5 text-purple-500" />
+                      <span>Pro Mode (3-Chart Terminal)</span>
+                    </span>
+                    <span className="text-[9px] font-mono px-1 rounded bg-purple-500/20 text-purple-500">
+                      PRO
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -477,8 +563,27 @@ export function TopTerminalBar({
           </div>
         </div>
 
-        {/* Right: Paper Trade Toggle Switch · Margin · Kill Switch · Theme · Risk · User */}
+        {/* Right: Order Presets (Scalper Mode) · Paper Trade Toggle Switch · Margin · Kill Switch · Theme · Risk · User */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Scalper Mode Order Presets Button — placed directly between P&L and Paper Trade */}
+          {deskMode === 'SCALPER' && onOpenOrderPresets && (
+            <button
+              type="button"
+              onClick={onOpenOrderPresets}
+              title="Configure Scalper Mode Order Presets (Product Type, SL/Target, Trailing SL, Default Lots)"
+              className={`px-2.5 py-1 rounded border text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                scalperPresetsActive
+                  ? 'border-blue-500/70 bg-blue-500/15 text-blue-600 dark:text-blue-300 hover:bg-blue-600 hover:text-white'
+                  : 'ox-border ox-surface-alt ox-text hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-400'
+              }`}
+            >
+              <Sliders className="w-3.5 h-3.5 shrink-0" />
+              <span>Order Preset</span>
+              {scalperPresetsActive && (
+                <span className="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />
+              )}
+            </button>
+          )}
 
           {/* Paper Trade / LIVE Mode Toggle Switch */}
           <button
@@ -549,15 +654,83 @@ export function TopTerminalBar({
             <SlidersHorizontal className="w-3.5 h-3.5" />
           </button>
 
-          {/* Fullscreen Toggle */}
-          <button
-            type="button"
-            onClick={handleToggleFullscreen}
-            title="Toggle Fullscreen"
-            className="hidden sm:inline-flex p-1.5 rounded border ox-border ox-surface-alt ox-muted hover:text-indigo-500 cursor-pointer"
-          >
-            <Maximize className="w-3.5 h-3.5" />
-          </button>
+          {/* Direct 1-Click Pro 3-Chart Scalper Mode Button (right next to Toggle Fullscreen) */}
+          {onEnterScalperProMode && (
+            <button
+              type="button"
+              onClick={onEnterScalperProMode}
+              title="Open Pro 3-Chart Scalper Terminal (Spot + Call + Put dark fullscreen mode)"
+              className="px-2 py-1 rounded border border-purple-500/60 bg-purple-600/15 text-purple-600 dark:text-purple-300 hover:bg-purple-600 hover:text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+            >
+              <Columns3 className="w-3.5 h-3.5 shrink-0" />
+              <span>Pro Mode</span>
+            </button>
+          )}
+
+          {/* Fullscreen Toggle (includes dropdown for Pro 3-Chart Terminal Mode + Browser Fullscreen) */}
+          <div className="relative inline-flex">
+            <button
+              type="button"
+              onClick={() => {
+                if (onEnterScalperProMode) {
+                  setFullscreenMenuOpen((v) => !v);
+                  setWorkspaceMenuOpen(false);
+                  setWidgetMenuOpen(false);
+                } else {
+                  handleToggleFullscreen();
+                }
+              }}
+              title="Toggle Fullscreen / Pro 3-Chart Scalper Mode"
+              className={`px-1.5 py-1.5 rounded border flex items-center gap-0.5 cursor-pointer transition-colors ${
+                fullscreenMenuOpen
+                  ? 'border-purple-500 bg-purple-500/15 text-purple-600 dark:text-purple-300'
+                  : 'ox-border ox-surface-alt ox-muted hover:text-indigo-500'
+              }`}
+            >
+              <Maximize className="w-3.5 h-3.5" />
+              {onEnterScalperProMode && <ChevronDown className="w-2.5 h-2.5 opacity-80" />}
+            </button>
+
+            {fullscreenMenuOpen && onEnterScalperProMode && (
+              <div className="absolute right-0 top-9 w-64 rounded-md border ox-border ox-surface shadow-2xl p-1.5 space-y-1 z-50">
+                <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider ox-muted">
+                  Fullscreen &amp; Pro Scalper Mode
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFullscreenMenuOpen(false);
+                    onEnterScalperProMode();
+                  }}
+                  className="w-full flex items-start gap-2.5 px-2.5 py-2 rounded text-left hover:bg-purple-500/15 transition-colors cursor-pointer group"
+                >
+                  <Columns3 className="w-4 h-4 text-purple-500 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold ox-text group-hover:text-purple-500 flex items-center gap-1.5">
+                      <span>Pro 3-Chart Terminal</span>
+                      <span className="px-1 py-0.2 rounded bg-purple-500/20 text-purple-600 dark:text-purple-300 text-[9px] font-mono">
+                        PRO
+                      </span>
+                    </div>
+                    <div className="text-[10px] ox-muted leading-snug mt-0.5">
+                      Full-screen Spot + Call + Put 3-chart dark layout with ITM/ATM/OTM &amp; quick Buy/Sell pads
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFullscreenMenuOpen(false);
+                    handleToggleFullscreen();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded text-left text-xs ox-text hover:bg-indigo-500/10 cursor-pointer"
+                >
+                  <Maximize className="w-3.5 h-3.5 ox-muted shrink-0" />
+                  <span>Browser Fullscreen</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           {/* Sign Out */}
           <button

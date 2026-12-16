@@ -14,6 +14,8 @@ import {
   normalizeBrokerId,
   placeLiveNonFyersOrder,
   reconcileNonFyersLiveState,
+  refreshAngelOneSession,
+  requestUpstoxAutomatedToken,
 } from './brokerAdapters.ts';
 import {
   buildFyersAuthorizeUrl,
@@ -26,10 +28,16 @@ import {
   modifyLiveFyersOrder,
   placeLiveFyersOrder,
   reconcileFyersLiveState,
+  refreshFyersAccessToken,
   refreshFyersFundsOnly,
   type ReconciledFillDelta,
 } from './fyersClient.ts';
-import { getBrokerRedirectUri } from './oauthHelpers.ts';
+import {
+  getBrokerCredentialModes,
+  getBrokerEnvChecks,
+  getBrokerRedirectUri,
+  getBrokerRedirectUriSource,
+} from './oauthHelpers.ts';
 
 export { ALL_BROKER_IDS, BROKER_METADATA, normalizeBrokerId, type ReconciledFillDelta };
 
@@ -95,7 +103,15 @@ export function listAllBrokerStatuses(userId: string): BrokerCatalogItem[] {
       clientName: st.clientName,
       credentialMasked: st.appIdMasked,
       redirectUri: getBrokerRedirectUri(meta.slug),
+      redirectUriSource: getBrokerRedirectUriSource(meta.slug),
+      notifierUrl: st.notifierUrl,
+      tokenRequestPending: st.tokenRequestPending,
+      hasRefreshToken: st.hasRefreshToken,
+      hasPinConfigured: st.hasPinConfigured,
+      autoTokenSupported: st.autoTokenSupported,
       requiredEnvVars: meta.requiredEnvVars,
+      envVarChecks: getBrokerEnvChecks(id),
+      credentialModes: getBrokerCredentialModes(id),
       isActive: id === active,
     };
   });
@@ -105,11 +121,96 @@ export function buildBrokerAuthUrl(
   userId: string,
   broker: BrokerId,
   state: string,
-): { url: string } | { error: string } {
+): { url: string; redirectUri?: string; clientIdMasked?: string } | { error: string } {
   if (broker === 'FYERS') {
-    return buildFyersAuthorizeUrl(userId, state);
+    const built = buildFyersAuthorizeUrl(userId, state);
+    if ('error' in built) return built;
+    return {
+      ...built,
+      redirectUri: getBrokerRedirectUri('fyers'),
+    };
   }
   return buildNonFyersAuthorizeUrl(broker, state);
+}
+
+export async function triggerBrokerAutoToken(
+  userId: string,
+  broker: BrokerId,
+  options?: { pin?: string; totp?: string },
+): Promise<
+  | {
+      ok: true;
+      mode: 'IMMEDIATE' | 'PENDING_APPROVAL';
+      status: BrokerStatus;
+      message: string;
+      authorizationExpiry?: number;
+      notifierUrl?: string;
+    }
+  | { ok: false; error: string }
+> {
+  setActiveBroker(userId, broker);
+
+  if (broker === 'FYERS') {
+    const res = await refreshFyersAccessToken(userId, options?.pin, true);
+    if (!res.ok) return { ok: false, error: res.error };
+    await reconcileFyersLiveState(userId, { silent: true }).catch(() => {});
+    return {
+      ok: true,
+      mode: 'IMMEDIATE',
+      status: getFyersBrokerStatus(userId),
+      message: `Fyers daily token auto-renewed (${res.clientId}).`,
+    };
+  }
+
+  if (broker === 'UPSTOX') {
+    const res = await requestUpstoxAutomatedToken(userId);
+    if (!res.ok) return { ok: false, error: res.error };
+    return {
+      ok: true,
+      mode: 'PENDING_APPROVAL',
+      status: getNonFyersBrokerStatus(userId, 'UPSTOX'),
+      authorizationExpiry: res.authorizationExpiry,
+      notifierUrl: res.notifierUrl,
+      message:
+        'Approval request sent to your Upstox app & WhatsApp. Tap Approve to connect automatically.',
+    };
+  }
+
+  if (broker === 'ANGELONE') {
+    const res = await refreshAngelOneSession(userId, options?.totp, true);
+    if (!res.ok) return { ok: false, error: res.error };
+    await reconcileNonFyersLiveState(userId, 'ANGELONE').catch(() => {});
+    return {
+      ok: true,
+      mode: 'IMMEDIATE',
+      status: getNonFyersBrokerStatus(userId, 'ANGELONE'),
+      message: `AngelOne SmartAPI session auto-generated (${res.clientId}).`,
+    };
+  }
+
+  return {
+    ok: false,
+    error: `${BROKER_METADATA[broker].name} does not support automatic token generation. Use OAuth Login or update your daily token in Settings > Secrets.`,
+  };
+}
+
+export async function autoRenewBrokerIfEligible(
+  userId: string,
+  broker?: BrokerId,
+): Promise<boolean> {
+  const target = broker ?? getActiveBrokerId(userId);
+  const st = getBrokerStatusFor(userId, target);
+  if (st.connected) return false;
+
+  if (target === 'FYERS' && st.hasRefreshToken && st.hasPinConfigured) {
+    const res = await refreshFyersAccessToken(userId).catch(() => ({ ok: false as const }));
+    return res.ok;
+  }
+  if (target === 'ANGELONE' && st.hasAppCredentials) {
+    const res = await refreshAngelOneSession(userId).catch(() => ({ ok: false as const }));
+    return res.ok;
+  }
+  return false;
 }
 
 export async function connectOrExchangeBroker(params: {
@@ -127,16 +228,23 @@ export async function connectOrExchangeBroker(params: {
       await reconcileFyersLiveState(params.userId);
       return { ok: true, status: getFyersBrokerStatus(params.userId) };
     }
-    // Check if backend FYERS_ACCESS_TOKEN is already configured
-    const st = await checkFyersHealthAndFunds(params.userId);
+    // Check if backend FYERS_ACCESS_TOKEN is already configured & valid
+    let st = await checkFyersHealthAndFunds(params.userId);
+    if (!st.connected && st.hasRefreshToken && st.hasPinConfigured) {
+      const renewed = await refreshFyersAccessToken(params.userId);
+      if (renewed.ok) {
+        st = getFyersBrokerStatus(params.userId);
+      }
+    }
     if (st.connected) {
       await reconcileFyersLiveState(params.userId);
       return { ok: true, status: getFyersBrokerStatus(params.userId) };
     }
     return {
       ok: false,
-      error:
-        'Fyers requires either FYERS_ACCESS_TOKEN in backend env or completing daily OAuth login with FYERS_APP_ID & FYERS_SECRET_ID.',
+      error: st.hasRefreshToken
+        ? 'Fyers daily token expired. Enter your 4-digit Fyers PIN in Auto-Renew Token or complete OAuth login.'
+        : 'Fyers requires either FYERS_ACCESS_TOKEN in backend env or completing daily OAuth login with FYERS_APP_ID & FYERS_SECRET_ID.',
     };
   }
 
@@ -272,7 +380,12 @@ export async function exitAllLiveBrokerPositions(userId: string): Promise<{ ok: 
       mode: 'LIVE',
       orderTag: `SXK${Date.now().toString(36).slice(-8).toUpperCase()}`,
       symbol: String(r.symbol),
-      exchange: (String(r.exchange) === 'BSE' ? 'BSE' : 'NSE'),
+      exchange:
+        String(r.exchange) === 'MCX'
+          ? 'MCX'
+          : String(r.exchange) === 'BSE'
+            ? 'BSE'
+            : 'NSE',
       segment: (String(r.segment) === 'CM' ? 'CM' : 'FO'),
       side: netQty > 0 ? 'SELL' : 'BUY',
       orderType: 'MARKET',

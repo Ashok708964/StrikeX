@@ -107,8 +107,31 @@ export const api = {
       `/api/market/option-chain?underlying=${encodeURIComponent(underlying)}${expiry ? `&expiry=${encodeURIComponent(expiry)}` : ''}`,
     ),
 
+  getQuotes: (symbols: string[]) =>
+    apiFetch<{
+      quotes: QuoteTick[];
+      provider?: 'FYERS' | 'UPSTOX' | null;
+      feedStatus?: {
+        status: 'LIVE' | 'DEGRADED' | 'TOKEN_EXPIRED' | 'DISCONNECTED';
+        provider: 'FYERS' | 'UPSTOX' | null;
+        lastTickAt: number;
+        lastError: string | null;
+      };
+      serverTime?: number;
+    }>(`/api/market/quotes?symbols=${encodeURIComponent(symbols.join(','))}`),
+
   getDepth: (symbol: string) =>
     apiFetch<{ quote: QuoteTick }>(`/api/market/depth?symbol=${encodeURIComponent(symbol)}`),
+
+  getUnderlyings: () =>
+    apiFetch<{
+      underlyings: Array<{
+        label: string;
+        underlying: string;
+        symbol: string;
+        exchange: 'NSE' | 'BSE' | 'MCX';
+      }>;
+    }>('/api/market/underlyings'),
 
   previewOrder: (body: {
     mode: TradingMode;
@@ -247,7 +270,22 @@ export const api = {
       body: JSON.stringify({ broker }),
     }),
   getBrokerAuthUrl: (broker: BrokerId) =>
-    apiFetch<{ url: string }>(`/api/brokers/${encodeURIComponent(broker)}/auth-url`),
+    apiFetch<{ url: string; redirectUri?: string; clientIdMasked?: string }>(
+      `/api/brokers/${encodeURIComponent(broker)}/auth-url?origin=${encodeURIComponent(window.location.origin)}`,
+    ),
+  autoGenerateBrokerToken: (broker: BrokerId, body: { pin?: string; totp?: string } = {}) =>
+    apiFetch<{
+      ok: boolean;
+      mode: 'IMMEDIATE' | 'PENDING_APPROVAL';
+      status: BrokerStatus;
+      message: string;
+      authorizationExpiry?: number;
+      notifierUrl?: string;
+      brokers: BrokerCatalogItem[];
+    }>(`/api/brokers/${encodeURIComponent(broker)}/auto-token`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   connectBroker: (broker: BrokerId, body: { code?: string; totp?: string } = {}) =>
     apiFetch<{ ok: boolean; status: BrokerStatus; brokers: BrokerCatalogItem[] }>(
       `/api/brokers/${encodeURIComponent(broker)}/connect`,
@@ -281,7 +319,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  getFyersAuthUrl: () => apiFetch<{ url: string }>('/api/fyers/auth-url'),
+  getFyersAuthUrl: () =>
+    apiFetch<{ url: string }>(
+      `/api/fyers/auth-url?origin=${encodeURIComponent(window.location.origin)}`,
+    ),
   exchangeFyersCode: (authCode: string) =>
     apiFetch<{ ok: boolean; status: BrokerStatus }>('/api/fyers/exchange-code', {
       method: 'POST',
@@ -393,6 +434,8 @@ export class TerminalStreamClient {
   private ws: WebSocket | null = null;
   private reconnectAttempt = 0;
   private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private lastMessageAt = 0;
   private closedByUser = false;
   private symbols: string[] = [];
   private activeLadderSymbol: string | null = null;
@@ -423,6 +466,7 @@ export class TerminalStreamClient {
 
   disconnect(): void {
     this.closedByUser = true;
+    this.stopHeartbeat();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -430,6 +474,41 @@ export class TerminalStreamClient {
     this.ws?.close();
     this.ws = null;
     this.handlers.onConnectionChange('DISCONNECTED');
+  }
+
+  private stopHeartbeat(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private startHeartbeat(ws: WebSocket): void {
+    this.stopHeartbeat();
+    this.lastMessageAt = Date.now();
+    this.pingTimer = window.setInterval(() => {
+      if (this.closedByUser || this.ws !== ws) {
+        this.stopHeartbeat();
+        return;
+      }
+      if (Date.now() - this.lastMessageAt > 35_000) {
+        // Reverse proxy silently stalled the socket — force clean reconnect
+        this.stopHeartbeat();
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'PING' }));
+        } catch {
+          // ignore
+        }
+      }
+    }, 12_000);
   }
 
   private openSocket(): void {
@@ -441,12 +520,18 @@ export class TerminalStreamClient {
 
     ws.onopen = () => {
       this.reconnectAttempt = 0;
+      this.lastMessageAt = Date.now();
       ws.send(JSON.stringify({ type: 'AUTH', token }));
+      this.startHeartbeat(ws);
     };
 
     ws.onmessage = (ev) => {
+      this.lastMessageAt = Date.now();
       try {
         const msg = JSON.parse(String(ev.data)) as { type: string; payload: unknown };
+        if (msg.type === 'PONG') {
+          return;
+        }
         if (msg.type === 'AUTH_OK') {
           this.handlers.onConnectionChange('CONNECTED');
           if (this.symbols.length > 0 || this.activeLadderSymbol) {
@@ -465,6 +550,7 @@ export class TerminalStreamClient {
     };
 
     ws.onclose = () => {
+      this.stopHeartbeat();
       if (this.closedByUser) return;
       this.handlers.onConnectionChange('RECONNECTING');
       const delay = Math.min(12_000, 800 * Math.pow(1.6, this.reconnectAttempt));

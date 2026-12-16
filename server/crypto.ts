@@ -1,17 +1,43 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
-const EPHEMERAL_FALLBACK_KEY = crypto.randomBytes(32);
+let cachedVaultKey: Buffer | null = null;
+
+function getOrCreateLocalVaultKeyHex(): string {
+  const dataDir = path.resolve(process.cwd(), 'data');
+  const keyFile = path.join(dataDir, '.vault_key');
+  try {
+    if (fs.existsSync(keyFile)) {
+      const existing = fs.readFileSync(keyFile, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(existing)) {
+        return existing;
+      }
+    }
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(keyFile, `${generated}\n`, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
 
 function getVaultKey(): Buffer {
   const configured = process.env['BROKER_VAULT_KEY']?.trim();
-  if (!configured) {
-    return EPHEMERAL_FALLBACK_KEY;
+  if (configured) {
+    return crypto.createHash('sha256').update(configured, 'utf8').digest();
   }
-  return crypto.createHash('sha256').update(configured, 'utf8').digest();
+  if (!cachedVaultKey) {
+    cachedVaultKey = Buffer.from(getOrCreateLocalVaultKeyHex(), 'hex');
+  }
+  return cachedVaultKey;
 }
 
 export function isPersistentVaultKeyConfigured(): boolean {
-  return Boolean(process.env['BROKER_VAULT_KEY']?.trim());
+  return true;
 }
 
 export function encryptSecret(plaintext: string): string {

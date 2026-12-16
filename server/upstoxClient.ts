@@ -15,6 +15,7 @@ import {
   updateUnderlyingExpiries,
   upsertInstruments,
 } from './symbolMaster.ts';
+import { isEnvTokenRejected, markBrokerSessionExpired } from './tokenState.ts';
 
 export interface LiveDepthResult {
   bids: QuoteTick['bids'];
@@ -36,6 +37,16 @@ export interface LiveDepthResult {
 }
 
 const UPSTOX_API_BASE = 'https://api.upstox.com/v2';
+const UPSTOX_API_V3_BASE = 'https://api.upstox.com/v3';
+const LEGACY_FAKE_EXPIRY_RE = /(?:02JAN|03JAN|09JAN|10JAN|30JAN|31JAN|27FEB)\d*(?:CE|PE|FUT)$/i;
+const invalidUpstoxSymbols = new Map<string, number>(); // sym -> expiresAt
+const INVALID_SYMBOL_CACHE_MS = 5 * 60_000;
+const upstoxHistoryCache = new Map<string, { expiresAt: number; candles: CandleBar[] }>();
+const upstoxHistoryInFlight = new Map<
+  string,
+  Promise<{ ok: true; candles: CandleBar[] } | { ok: false; statusCode: number; error: string }>
+>();
+const HISTORY_CACHE_TTL_MS = 5000;
 
 // Canonical StrikeX symbol <-> Upstox v2 instrument_key
 const STATIC_SYMBOL_TO_UPSTOX_KEY: Record<string, string> = {
@@ -46,6 +57,19 @@ const STATIC_SYMBOL_TO_UPSTOX_KEY: Record<string, string> = {
   'BSE:SENSEX-INDEX': 'BSE_INDEX|SENSEX',
   'BSE:BANKEX-INDEX': 'BSE_INDEX|BANKEX',
   'NSE:INDIAVIX-INDEX': 'NSE_INDEX|India VIX',
+  'NSE:RELIANCE-EQ': 'NSE_EQ|INE002A01018',
+  'NSE:HDFCBANK-EQ': 'NSE_EQ|INE040A01034',
+  'NSE:ICICIBANK-EQ': 'NSE_EQ|INE090A01021',
+  'NSE:INFY-EQ': 'NSE_EQ|INE009A01021',
+  'NSE:TCS-EQ': 'NSE_EQ|INE467B01029',
+  'NSE:SBIN-EQ': 'NSE_EQ|INE062A01020',
+  'NSE:TATAMOTORS-EQ': 'NSE_EQ|INE155A01022',
+  'NSE:AXISBANK-EQ': 'NSE_EQ|INE238A01034',
+  'NSE:BHARTIARTL-EQ': 'NSE_EQ|INE397D01024',
+  'NSE:LT-EQ': 'NSE_EQ|INE018A01030',
+  'BSE:RELIANCE-A': 'BSE_EQ|INE002A01018',
+  'BSE:TCS-A': 'BSE_EQ|INE467B01029',
+  'BSE:HDFCBANK-A': 'BSE_EQ|INE040A01034',
 };
 
 const UPSTOX_KEY_TO_STATIC_SYMBOL: Record<string, string> = Object.fromEntries(
@@ -81,20 +105,25 @@ export function resolveSymbolFromUpstoxKey(instrumentKey: string): string | null
 function getUpstoxAccessToken(userId: string): string | null {
   const row = db
     .prepare(
-      `SELECT access_token_enc, token_expires_at FROM broker_sessions WHERE user_id = ? AND broker = 'UPSTOX'`,
+      `SELECT access_token_enc, token_expires_at, health_status FROM broker_sessions WHERE user_id = ? AND broker = 'UPSTOX'`,
     )
-    .get(userId) as { access_token_enc: string | null; token_expires_at: number | null } | undefined;
+    .get(userId) as
+    | { access_token_enc: string | null; token_expires_at: number | null; health_status?: string }
+    | undefined;
 
-  if (row?.access_token_enc) {
-    if (row.token_expires_at && row.token_expires_at <= Date.now()) {
-      return null;
+  if (row?.access_token_enc && row.health_status !== 'TOKEN_EXPIRED') {
+    const isExpired = Boolean(row.token_expires_at && row.token_expires_at <= Date.now());
+    if (!isExpired) {
+      const decrypted = decryptSecret(row.access_token_enc);
+      if (decrypted) return decrypted;
     }
-    const decrypted = decryptSecret(row.access_token_enc);
-    if (decrypted) return decrypted;
   }
 
   const envToken = (process.env['UPSTOX_ACCESS_TOKEN'] ?? '').trim();
-  return envToken || null;
+  if (envToken && !isEnvTokenRejected(userId, 'UPSTOX', envToken)) {
+    return envToken;
+  }
+  return null;
 }
 
 async function upstoxFetch<T>(
@@ -104,23 +133,38 @@ async function upstoxFetch<T>(
 ): Promise<{ ok: true; data: T } | { ok: false; statusCode: number; error: string }> {
   const token = getUpstoxAccessToken(userId);
   if (!token) {
+    const hasKey = Boolean(
+      (process.env['UPSTOX_API_KEY'] || process.env['UPSTOX_CLIENT_ID'] || '').trim() &&
+        (
+          process.env['UPSTOX_API_SECRET'] ||
+          process.env['UPSTOX_CLIENT_SECRET'] ||
+          process.env['UPSTOX_SECRET_KEY'] ||
+          process.env['UPSTOX_SECRET'] ||
+          ''
+        ).trim(),
+    );
     return {
       ok: false,
-      statusCode: 503,
-      error: 'Upstox is not connected. Complete Upstox daily login to stream live data.',
+      statusCode: 401,
+      error: hasKey
+        ? 'Upstox daily session expired or not connected. Click Auto-Generate Token or Login via Upstox OAuth.'
+        : 'Upstox API credentials (UPSTOX_API_KEY & UPSTOX_API_SECRET) are not configured on this server yet. Add them in AI Studio Settings → Secrets and restart/re-publish, then click Connect Upstox.',
     };
   }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+    if (!url.includes('/v3/')) {
+      headers['Api-Version'] = '2.0';
+    }
     const res = await fetch(url, {
       method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'Api-Version': '2.0',
-        Authorization: `Bearer ${token}`,
-      },
+      headers,
       signal: controller.signal,
     });
     const text = await res.text();
@@ -139,12 +183,26 @@ async function upstoxFetch<T>(
       const errors = Array.isArray(json['errors'])
         ? (json['errors'] as Array<{ message?: string; errorCode?: string }>)
         : [];
-      const errMsg =
+      const errCode = errors[0]?.errorCode || '';
+      const rawMsg =
         errors[0]?.message ||
         (typeof json['message'] === 'string' ? json['message'] : '') ||
         `Upstox API error (${res.status})`;
-      const statusCode = res.status === 401 ? 401 : res.status >= 400 ? res.status : 502;
-      return { ok: false, statusCode, error: errMsg };
+      const isAuthErr =
+        res.status === 401 ||
+        errCode === 'UDAPI100050' ||
+        /invalid token/i.test(rawMsg);
+      const statusCode = isAuthErr ? 401 : res.status >= 400 ? res.status : 502;
+      if (isAuthErr) {
+        markBrokerSessionExpired(userId, 'UPSTOX', token);
+      }
+      return {
+        ok: false,
+        statusCode,
+        error: isAuthErr
+          ? `${rawMsg} — Upstox tokens expire at 03:30 IST daily. Use Auto-Generate Token or OAuth Login.`
+          : rawMsg,
+      };
     }
 
     return { ok: true, data: json as T };
@@ -202,6 +260,13 @@ const contractExpiryCache = new Map<
   string,
   { fetchedAt: number; expiries: string[]; contractsByKey: Map<string, UpstoxContractRecord> }
 >();
+const contractLoadInFlight = new Map<
+  string,
+  Promise<
+    | { ok: true; expiries: string[]; contractsByKey: Map<string, UpstoxContractRecord> }
+    | { ok: false; statusCode: number; error: string }
+  >
+>();
 
 async function loadUpstoxOptionContracts(
   userId: string,
@@ -217,43 +282,145 @@ async function loadUpstoxOptionContracts(
     return { ok: true, expiries: cached.expiries, contractsByKey: cached.contractsByKey };
   }
 
-  const res = await upstoxFetch<{ data?: UpstoxContractRecord[] }>(
-    userId,
-    `${UPSTOX_API_BASE}/option/contract?instrument_key=${encodeURIComponent(indexKey)}`,
-    9000,
-  );
-  if (!res.ok) {
-    return res;
+  const pendingKey = `${userId}:${uKey}`;
+  const inFlight = contractLoadInFlight.get(pendingKey);
+  if (inFlight) return inFlight;
+
+  const task = (async (): Promise<
+    | { ok: true; expiries: string[]; contractsByKey: Map<string, UpstoxContractRecord> }
+    | { ok: false; statusCode: number; error: string }
+  > => {
+    const res = await upstoxFetch<{ data?: UpstoxContractRecord[] }>(
+      userId,
+      `${UPSTOX_API_BASE}/option/contract?instrument_key=${encodeURIComponent(indexKey)}`,
+      9000,
+    );
+    if (!res.ok) {
+      return res;
+    }
+    if (!Array.isArray(res.data.data) || res.data.data.length === 0) {
+      return {
+        ok: false,
+        statusCode: 502,
+        error: `Upstox returned no active option contracts for ${uKey}.`,
+      };
+    }
+
+    const cfg = UNDERLYINGS[uKey];
+    const expirySet = new Set<string>();
+    const contractsByKey = new Map<string, UpstoxContractRecord>();
+    for (const c of res.data.data) {
+      const exp = typeof c.expiry === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(c.expiry) ? c.expiry : '';
+      if (exp) expirySet.add(exp);
+      if (typeof c.instrument_key === 'string' && c.instrument_key) {
+        contractsByKey.set(c.instrument_key.toUpperCase(), c);
+        const optType =
+          c.instrument_type === 'CE' || c.instrument_type === 'PE' ? c.instrument_type : null;
+        const strike = Number(c.strike_price ?? 0);
+        if (cfg && exp && optType && strike > 0) {
+          const canonical = formatCanonicalOptionSymbol(cfg.exchange, uKey, exp, strike, optType);
+          registerUpstoxInstrumentKey(canonical, c.instrument_key);
+        }
+      }
+    }
+
+    const expiries = Array.from(expirySet).sort();
+    if (expiries.length > 0) {
+      updateUnderlyingExpiries(uKey, expiries);
+      contractExpiryCache.set(uKey, {
+        fetchedAt: Date.now(),
+        expiries,
+        contractsByKey,
+      });
+    }
+    return { ok: true, expiries, contractsByKey };
+  })();
+
+  contractLoadInFlight.set(pendingKey, task);
+  try {
+    return await task;
+  } finally {
+    contractLoadInFlight.delete(pendingKey);
   }
-  if (!Array.isArray(res.data.data) || res.data.data.length === 0) {
-    return {
-      ok: false,
-      statusCode: 502,
-      error: `Upstox returned no active option contracts for ${uKey}.`,
-    };
+}
+
+function parseOptionSymbolParts(symbol: string): {
+  underlying: string;
+  strike: number;
+  optionType: 'CE' | 'PE';
+  expiryIso?: string;
+} | null {
+  const sym = symbol.trim().toUpperCase();
+  const body = sym.includes(':') ? sym.slice(sym.indexOf(':') + 1) : sym;
+  const optMatch = body.match(/(CE|PE)$/);
+  if (!optMatch) return null;
+  const optionType = optMatch[1] as 'CE' | 'PE';
+
+  const underlyingCandidates = ['MIDCPNIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'BANKEX', 'NIFTY'];
+  const underlying = underlyingCandidates.find((u) => body.startsWith(u));
+  if (!underlying) return null;
+
+  const rest = body.slice(underlying.length, -2); // expiry + strike
+  // Canonical StrikeX/Upstox format: YYMMDD + strike (e.g., 26121725950)
+  const yymmdd = rest.match(/^(\d{2})(\d{2})(\d{2})(\d+(?:\.\d+)?)$/);
+  if (yymmdd) {
+    const expiryIso = `20${yymmdd[1]}-${yymmdd[2]}-${yymmdd[3]}`;
+    const strike = Number(yymmdd[4]);
+    if (strike > 0) return { underlying, strike, optionType, expiryIso };
   }
 
-  const expirySet = new Set<string>();
-  const contractsByKey = new Map<string, UpstoxContractRecord>();
-  for (const c of res.data.data) {
-    if (typeof c.expiry === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(c.expiry)) {
-      expirySet.add(c.expiry);
-    }
-    if (typeof c.instrument_key === 'string' && c.instrument_key) {
-      contractsByKey.set(c.instrument_key.toUpperCase(), c);
-    }
+  // Fyers monthly (YYMMM + strike) or weekly (YYMDD + strike) format
+  const fyersMonthly = rest.match(/^\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d+(?:\.\d+)?)$/);
+  if (fyersMonthly) {
+    const strike = Number(fyersMonthly[1]);
+    if (strike > 0) return { underlying, strike, optionType };
+  }
+  const fyersWeekly = rest.match(/^\d{2}[1-9OND]\d{2}(\d+(?:\.\d+)?)$/);
+  if (fyersWeekly) {
+    const strike = Number(fyersWeekly[1]);
+    if (strike > 0) return { underlying, strike, optionType };
   }
 
-  const expiries = Array.from(expirySet).sort();
-  if (expiries.length > 0) {
-    updateUnderlyingExpiries(uKey, expiries);
-    contractExpiryCache.set(uKey, {
-      fetchedAt: Date.now(),
-      expiries,
-      contractsByKey,
-    });
+  return null;
+}
+
+export async function resolveUpstoxInstrumentKeyAsync(
+  userId: string,
+  symbol: string,
+): Promise<string | null> {
+  const sym = symbol.trim().toUpperCase();
+  const direct = resolveUpstoxInstrumentKey(sym);
+  if (direct) return direct;
+
+  const parsed = parseOptionSymbolParts(sym);
+  if (!parsed) return null;
+  const cfg = UNDERLYINGS[parsed.underlying];
+  const indexKey = cfg ? STATIC_SYMBOL_TO_UPSTOX_KEY[cfg.spotSymbol] : undefined;
+  if (!indexKey) return null;
+
+  const loaded = await loadUpstoxOptionContracts(userId, parsed.underlying, indexKey);
+  if (!loaded.ok) return null;
+
+  const afterLoad = resolveUpstoxInstrumentKey(sym);
+  if (afterLoad) return afterLoad;
+
+  // Match by exact expiry (if known) or nearest active expiry with same strike + CE/PE
+  const targetExpiry =
+    parsed.expiryIso && loaded.expiries.includes(parsed.expiryIso)
+      ? parsed.expiryIso
+      : loaded.expiries[0];
+  for (const c of loaded.contractsByKey.values()) {
+    if (
+      c.instrument_key &&
+      c.instrument_type === parsed.optionType &&
+      Number(c.strike_price) === parsed.strike &&
+      (!targetExpiry || c.expiry === targetExpiry)
+    ) {
+      registerUpstoxInstrumentKey(sym, c.instrument_key);
+      return c.instrument_key;
+    }
   }
-  return { ok: true, expiries, contractsByKey };
+  return null;
 }
 
 interface UpstoxChainLeg {
@@ -303,6 +470,13 @@ export async function fetchUpstoxLiveOptionChain(
       ok: false,
       statusCode: 400,
       error: `Unsupported underlying "${underlying}".`,
+    };
+  }
+  if (cfg.exchange === 'MCX') {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: `Upstox Option Chain supports NSE & BSE indices. Switch to Fyers for ${underlying} (MCX) options.`,
     };
   }
 
@@ -367,12 +541,20 @@ export async function fetchUpstoxLiveOptionChain(
     if (rec) break;
   }
 
-  // Sort all strikes ascending and slice a clean window around ATM (±20 strikes)
+  // Sort all strikes ascending and slice a clean window around ATM (±18 strikes)
   const sortedStrikes = [...strikes]
     .filter((s) => Number(s.strike_price ?? 0) > 0)
     .sort((a, b) => Number(a.strike_price) - Number(b.strike_price));
 
-  if (!(spotLtp > 0) && sortedStrikes.length > 0) {
+  if (sortedStrikes.length === 0) {
+    return {
+      ok: false,
+      statusCode: 502,
+      error: `Upstox returned no valid option strikes for ${underlying} (${selectedExpiry}).`,
+    };
+  }
+
+  if (!(spotLtp > 0)) {
     spotLtp = Number(sortedStrikes[Math.floor(sortedStrikes.length / 2)].strike_price ?? 0);
   }
 
@@ -387,7 +569,8 @@ export async function fetchUpstoxLiveOptionChain(
     }
   }
 
-  const atmIdx = sortedStrikes.findIndex((s) => Number(s.strike_price) === atmStrike);
+  const rawAtmIdx = sortedStrikes.findIndex((s) => Number(s.strike_price) === atmStrike);
+  const atmIdx = rawAtmIdx >= 0 ? rawAtmIdx : Math.floor(sortedStrikes.length / 2);
   const windowHalf = 18;
   const startIdx = Math.max(0, atmIdx - windowHalf);
   const endIdx = Math.min(sortedStrikes.length, atmIdx + windowHalf + 1);
@@ -576,6 +759,14 @@ interface UpstoxFullQuoteEntry {
   };
 }
 
+interface UpstoxLtpV3Entry {
+  instrument_token?: string;
+  last_price?: number;
+  volume?: number;
+  ltq?: number;
+  cp?: number;
+}
+
 function parseDepthSide(raw: UpstoxQuoteDepthEntry[] | undefined): DepthLevel[] {
   if (!Array.isArray(raw)) return [];
   const levels: DepthLevel[] = [];
@@ -591,20 +782,48 @@ function parseDepthSide(raw: UpstoxQuoteDepthEntry[] | undefined): DepthLevel[] 
 }
 
 /**
- * Fetches live full market quotes (including 5-level depth) from Upstox API v2
- * for all provided StrikeX symbols that have a known Upstox instrument_key.
+ * Fetches live market quotes (full depth via v2 with binary batch isolation + v3 LTP fallback)
+ * for all provided StrikeX symbols that resolve to active Upstox instrument keys.
  */
 export async function fetchUpstoxLiveQuotes(
   userId: string,
   symbols: string[],
 ): Promise<Map<string, Partial<QuoteTick>>> {
   const out = new Map<string, Partial<QuoteTick>>();
+  const now = Date.now();
+  const cleaned = Array.from(
+    new Set(
+      symbols
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => {
+          if (!s || s.startsWith('MCX:') || LEGACY_FAKE_EXPIRY_RE.test(s)) return false;
+          const blockedUntil = invalidUpstoxSymbols.get(s);
+          if (blockedUntil && blockedUntil > now) return false;
+          if (blockedUntil) invalidUpstoxSymbols.delete(s);
+          return true;
+        }),
+    ),
+  );
+  if (cleaned.length === 0) return out;
+
+  // Prioritize index benchmarks first
+  cleaned.sort((a, b) => (a.endsWith('-INDEX') ? 0 : 1) - (b.endsWith('-INDEX') ? 0 : 1));
+
+  const resolvedPairs = await Promise.all(
+    cleaned.map(async (sym) => {
+      const direct = resolveUpstoxInstrumentKey(sym);
+      if (direct) return { sym, key: direct };
+      const asyncKey = await resolveUpstoxInstrumentKeyAsync(userId, sym);
+      if (!asyncKey) {
+        invalidUpstoxSymbols.set(sym, Date.now() + INVALID_SYMBOL_CACHE_MS);
+      }
+      return { sym, key: asyncKey };
+    }),
+  );
+
   const keyToRequestedSym = new Map<string, string>();
   const keysToFetch: string[] = [];
-
-  for (const rawSym of symbols) {
-    const sym = rawSym.trim().toUpperCase();
-    const key = resolveUpstoxInstrumentKey(sym);
+  for (const { sym, key } of resolvedPairs) {
     if (!key) continue;
     const upperKey = key.toUpperCase();
     if (!keyToRequestedSym.has(upperKey)) {
@@ -615,25 +834,36 @@ export async function fetchUpstoxLiveQuotes(
 
   if (keysToFetch.length === 0) return out;
 
-  // Upstox allows up to 500 keys per call; chunk safely at 60
-  const batchSize = 60;
-  for (let i = 0; i < keysToFetch.length; i += batchSize) {
-    const chunk = keysToFetch.slice(i, i + batchSize);
-    const res = await upstoxFetch<{ data?: Record<string, UpstoxFullQuoteEntry> }>(
-      userId,
-      `${UPSTOX_API_BASE}/market-quote/quotes?instrument_key=${encodeURIComponent(chunk.join(','))}`,
-      7000,
+  const resolveCanonicalFromEntry = (
+    respKey: string,
+    instrumentToken: string | undefined,
+    singleBatchKey?: string,
+  ): string | null => {
+    const tokenKey = (instrumentToken || '').toUpperCase();
+    const rkUpper = respKey.toUpperCase();
+    const rkPipe = respKey.replace(':', '|').toUpperCase();
+    return (
+      (tokenKey ? keyToRequestedSym.get(tokenKey) : undefined) ||
+      keyToRequestedSym.get(rkUpper) ||
+      keyToRequestedSym.get(rkPipe) ||
+      (tokenKey ? resolveSymbolFromUpstoxKey(tokenKey) : undefined) ||
+      resolveSymbolFromUpstoxKey(rkPipe) ||
+      (singleBatchKey ? keyToRequestedSym.get(singleBatchKey.toUpperCase()) : undefined) ||
+      null
     );
-    if (!res.ok || !res.data.data || typeof res.data.data !== 'object') continue;
+  };
 
-    for (const [respKey, entry] of Object.entries(res.data.data)) {
-      const tokenKey = (entry.instrument_token || respKey).toUpperCase();
-      const canonicalSym =
-        keyToRequestedSym.get(tokenKey) ||
-        keyToRequestedSym.get(respKey.replace(':', '|').toUpperCase()) ||
-        resolveSymbolFromUpstoxKey(tokenKey);
+  const ingestFullQuoteData = (
+    data: Record<string, UpstoxFullQuoteEntry>,
+    batchKeys: string[],
+  ): number => {
+    const entries = Object.entries(data);
+    const singleKey = batchKeys.length === 1 && entries.length === 1 ? batchKeys[0] : undefined;
+    const ts = Date.now();
+    let ingested = 0;
+    for (const [respKey, entry] of entries) {
+      const canonicalSym = resolveCanonicalFromEntry(respKey, entry.instrument_token, singleKey);
       if (!canonicalSym) continue;
-
       const ltp = Number(entry.last_price ?? 0);
       if (!(ltp > 0)) continue;
 
@@ -678,10 +908,115 @@ export async function fetchUpstoxLiveQuotes(
           Number(entry.upper_circuit_limit ?? 0) > 0 ? Number(entry.upper_circuit_limit) : undefined,
         lowerCircuit:
           Number(entry.lower_circuit_limit ?? 0) > 0 ? Number(entry.lower_circuit_limit) : undefined,
-        timestamp: Date.now(),
+        timestamp: ts,
         feedSource: 'UPSTOX_LIVE',
       });
+      ingested++;
     }
+    return ingested;
+  };
+
+  const fetchLtpV3Fallback = async (batchKeys: string[]): Promise<boolean> => {
+    const res = await upstoxFetch<{ data?: Record<string, UpstoxLtpV3Entry> }>(
+      userId,
+      `${UPSTOX_API_V3_BASE}/market-quote/ltp?instrument_key=${encodeURIComponent(batchKeys.join(','))}`,
+      6000,
+    );
+    if (!res.ok || !res.data.data || typeof res.data.data !== 'object') {
+      return false;
+    }
+    const entries = Object.entries(res.data.data);
+    const singleKey = batchKeys.length === 1 && entries.length === 1 ? batchKeys[0] : undefined;
+    const ts = Date.now();
+    let ingested = 0;
+    for (const [respKey, entry] of entries) {
+      const canonicalSym = resolveCanonicalFromEntry(respKey, entry.instrument_token, singleKey);
+      if (!canonicalSym) continue;
+      const ltp = Number(entry.last_price ?? 0);
+      if (!(ltp > 0)) continue;
+      const prevClose = Number(entry.cp ?? 0) || ltp;
+      const change = Number((ltp - prevClose).toFixed(2));
+      const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+      out.set(canonicalSym, {
+        symbol: canonicalSym,
+        ltp: Number(ltp.toFixed(2)),
+        prevClose: Number(prevClose.toFixed(2)),
+        change,
+        changePct,
+        volume: Math.round(Number(entry.volume ?? 0)),
+        bid: ltp,
+        ask: ltp,
+        timestamp: ts,
+        feedSource: 'UPSTOX_LIVE',
+      });
+      ingested++;
+    }
+    return ingested > 0;
+  };
+
+  let lastFatalError: string | null = null;
+  let authFailed = false;
+
+  const fetchBatchWithIsolation = async (batchKeys: string[], depth = 0): Promise<void> => {
+    if (batchKeys.length === 0 || authFailed) return;
+    const res = await upstoxFetch<{ data?: Record<string, UpstoxFullQuoteEntry> }>(
+      userId,
+      `${UPSTOX_API_BASE}/market-quote/quotes?instrument_key=${encodeURIComponent(batchKeys.join(','))}`,
+      7000,
+    );
+
+    if (res.ok && res.data.data && typeof res.data.data === 'object') {
+      const ingested = ingestFullQuoteData(res.data.data, batchKeys);
+      if (ingested === 0) {
+        await fetchLtpV3Fallback(batchKeys);
+      }
+      return;
+    }
+
+    if (!res.ok) {
+      if (res.statusCode === 401) {
+        authFailed = true;
+        lastFatalError = res.error;
+        return;
+      }
+      if (res.statusCode === 429) {
+        lastFatalError = res.error;
+        return;
+      }
+      // Try v3 LTP fallback before bisecting if single key or batch full-quote rejected
+      if (batchKeys.length === 1) {
+        const ltpOk = await fetchLtpV3Fallback(batchKeys);
+        if (ltpOk) return;
+        const failedSym = keyToRequestedSym.get(batchKeys[0].toUpperCase());
+        if (failedSym) {
+          invalidUpstoxSymbols.set(failedSym, Date.now() + INVALID_SYMBOL_CACHE_MS);
+        }
+        lastFatalError = res.error;
+        return;
+      }
+      if (depth < 6) {
+        const mid = Math.ceil(batchKeys.length / 2);
+        await fetchBatchWithIsolation(batchKeys.slice(0, mid), depth + 1);
+        await fetchBatchWithIsolation(batchKeys.slice(mid), depth + 1);
+        return;
+      }
+      const ltpOk = await fetchLtpV3Fallback(batchKeys);
+      if (!ltpOk) {
+        lastFatalError = res.error;
+      }
+    }
+  };
+
+  // Upstox allows up to 500 keys per call; chunk safely at 45
+  const batchSize = 45;
+  for (let i = 0; i < keysToFetch.length; i += batchSize) {
+    if (authFailed) break;
+    const chunk = keysToFetch.slice(i, i + batchSize);
+    await fetchBatchWithIsolation(chunk);
+  }
+
+  if (out.size === 0 && lastFatalError) {
+    throw new Error(lastFatalError);
   }
 
   return out;
@@ -791,74 +1126,115 @@ export async function fetchUpstoxLiveHistory(
   | { ok: false; statusCode: number; error: string }
 > {
   const sym = symbol.trim().toUpperCase();
-  const instrumentKey = resolveUpstoxInstrumentKey(sym);
+  if (sym.startsWith('MCX:')) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: `${sym} is an MCX futures symbol. Connect Fyers for MCX commodity charts, or select an NSE/BSE index or option.`,
+    };
+  }
+  const instrumentKey = await resolveUpstoxInstrumentKeyAsync(userId, sym);
   if (!instrumentKey) {
     return {
       ok: false,
       statusCode: 404,
-      error: `Instrument key for ${sym} not loaded yet. Open the live Option Chain for this underlying first.`,
+      error: `Instrument key for ${sym} is not available in Upstox. Select an active NSE/BSE index or option contract.`,
     };
   }
 
-  const encodedKey = encodeURIComponent(instrumentKey);
-  const toDate = formatIsoDateIst(0);
+  const cacheKey = `${userId}::${sym}::${resolution}`;
+  const cached = upstoxHistoryCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { ok: true, candles: cached.candles };
+  }
+  const existing = upstoxHistoryInFlight.get(cacheKey);
+  if (existing) return existing;
 
-  if (resolution === 'D') {
-    const fromDate = formatIsoDateIst(-180);
-    const res = await upstoxFetch<{ data?: { candles?: unknown[][] } }>(
-      userId,
-      `${UPSTOX_API_BASE}/historical-candle/${encodedKey}/day/${toDate}/${fromDate}`,
-      9000,
-    );
-    if (!res.ok) return res;
-    const raw = Array.isArray(res.data.data?.candles) ? res.data.data.candles : [];
-    const parsed = raw
-      .map(parseUpstoxCandleTuple)
-      .filter((b): b is CandleBar => Boolean(b))
-      .sort((a, b) => a.time - b.time);
-    if (parsed.length === 0) {
-      return { ok: false, statusCode: 404, error: `No Upstox daily candles available for ${sym}.` };
+  const task = (async (): Promise<
+    { ok: true; candles: CandleBar[] } | { ok: false; statusCode: number; error: string }
+  > => {
+    const encodedKey = encodeURIComponent(instrumentKey);
+    const toDate = formatIsoDateIst(0);
+
+    const fetchWithV3ThenV2 = async (v3Url: string, v2Url: string, timeoutMs: number) => {
+      const v3Res = await upstoxFetch<{ data?: { candles?: unknown[][] } }>(userId, v3Url, timeoutMs);
+      if (v3Res.ok || v3Res.statusCode === 401 || v3Res.statusCode === 429) {
+        return v3Res;
+      }
+      const v2Res = await upstoxFetch<{ data?: { candles?: unknown[][] } }>(userId, v2Url, timeoutMs);
+      return v2Res.ok ? v2Res : v3Res;
+    };
+
+    if (resolution === 'D') {
+      const fromDate = formatIsoDateIst(-180);
+      const res = await fetchWithV3ThenV2(
+        `${UPSTOX_API_V3_BASE}/historical-candle/${encodedKey}/days/1/${toDate}/${fromDate}`,
+        `${UPSTOX_API_BASE}/historical-candle/${encodedKey}/day/${toDate}/${fromDate}`,
+        9000,
+      );
+      if (!res.ok) return res;
+      const raw = Array.isArray(res.data.data?.candles) ? res.data.data.candles : [];
+      const parsed = raw
+        .map(parseUpstoxCandleTuple)
+        .filter((b): b is CandleBar => Boolean(b))
+        .sort((a, b) => a.time - b.time);
+      if (parsed.length === 0) {
+        return { ok: false, statusCode: 404, error: `No Upstox daily candles available for ${sym}.` };
+      }
+      const finalBars = attachSessionVwap(parsed);
+      upstoxHistoryCache.set(cacheKey, { expiresAt: Date.now() + HISTORY_CACHE_TTL_MS, candles: finalBars });
+      return { ok: true, candles: finalBars };
     }
-    return { ok: true, candles: attachSessionVwap(parsed) };
-  }
 
-  // Intraday (1m, 3m, 5m, 15m): combine recent historical 1minute candles + live today's intraday 1minute candles
-  const fromDate = formatIsoDateIst(-7);
-  const [histRes, intraRes] = await Promise.all([
-    upstoxFetch<{ data?: { candles?: unknown[][] } }>(
-      userId,
-      `${UPSTOX_API_BASE}/historical-candle/${encodedKey}/1minute/${toDate}/${fromDate}`,
-      9000,
-    ),
-    upstoxFetch<{ data?: { candles?: unknown[][] } }>(
-      userId,
-      `${UPSTOX_API_BASE}/historical-candle/intraday/${encodedKey}/1minute`,
-      7000,
-    ),
-  ]);
+    // Intraday (1m, 3m, 5m, 15m): combine recent historical 1m candles + today's intraday 1m candles via Upstox v3
+    const fromDate = formatIsoDateIst(-7);
+    const [histRes, intraRes] = await Promise.all([
+      fetchWithV3ThenV2(
+        `${UPSTOX_API_V3_BASE}/historical-candle/${encodedKey}/minutes/1/${toDate}/${fromDate}`,
+        `${UPSTOX_API_BASE}/historical-candle/${encodedKey}/1minute/${toDate}/${fromDate}`,
+        9000,
+      ),
+      fetchWithV3ThenV2(
+        `${UPSTOX_API_V3_BASE}/historical-candle/intraday/${encodedKey}/minutes/1`,
+        `${UPSTOX_API_BASE}/historical-candle/intraday/${encodedKey}/1minute`,
+        7000,
+      ),
+    ]);
 
-  if (!histRes.ok && !intraRes.ok) {
-    return intraRes;
-  }
+    if (histRes.ok === false && histRes.statusCode === 401) return histRes;
+    if (intraRes.ok === false && intraRes.statusCode === 401) return intraRes;
 
-  const merged = new Map<number, CandleBar>();
-  const ingestList = (list: unknown[][] | undefined) => {
-    if (!Array.isArray(list)) return;
-    for (const tuple of list) {
-      const bar = parseUpstoxCandleTuple(tuple);
-      if (bar) merged.set(bar.time, bar);
+    if (!histRes.ok && !intraRes.ok) {
+      return intraRes;
     }
-  };
-  if (histRes.ok) ingestList(histRes.data.data?.candles);
-  if (intraRes.ok) ingestList(intraRes.data.data?.candles);
 
-  const sorted1m = Array.from(merged.values()).sort((a, b) => a.time - b.time);
-  if (sorted1m.length === 0) {
-    return { ok: false, statusCode: 404, error: `No Upstox intraday candles available for ${sym}.` };
+    const merged = new Map<number, CandleBar>();
+    const ingestList = (list: unknown[][] | undefined) => {
+      if (!Array.isArray(list)) return;
+      for (const tuple of list) {
+        const bar = parseUpstoxCandleTuple(tuple);
+        if (bar) merged.set(bar.time, bar);
+      }
+    };
+    if (histRes.ok) ingestList(histRes.data.data?.candles);
+    if (intraRes.ok) ingestList(intraRes.data.data?.candles);
+
+    const sorted1m = Array.from(merged.values()).sort((a, b) => a.time - b.time);
+    if (sorted1m.length === 0) {
+      return { ok: false, statusCode: 404, error: `No Upstox intraday candles available for ${sym}.` };
+    }
+
+    const bucketMinutes = Number.parseInt(resolution, 10) || 1;
+    const aggregated = aggregateCandles(sorted1m, bucketMinutes);
+    const finalBars = attachSessionVwap(aggregated.slice(-500));
+    upstoxHistoryCache.set(cacheKey, { expiresAt: Date.now() + HISTORY_CACHE_TTL_MS, candles: finalBars });
+    return { ok: true, candles: finalBars };
+  })();
+
+  upstoxHistoryInFlight.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    upstoxHistoryInFlight.delete(cacheKey);
   }
-
-  const bucketMinutes = Number.parseInt(resolution, 10) || 1;
-  const aggregated = aggregateCandles(sorted1m, bucketMinutes);
-  const bounded = aggregated.slice(-500);
-  return { ok: true, candles: attachSessionVwap(bounded) };
 }

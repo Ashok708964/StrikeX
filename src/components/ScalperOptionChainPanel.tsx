@@ -18,6 +18,12 @@ interface ScalperOptionChainPanelProps {
   selectedSymbol: string;
   ceSymbol: string;
   peSymbol: string;
+  selectedExpiry?: string;
+  brokerConnected?: boolean;
+  reloadTrigger?: number;
+  onChangeExpiry?: (expiry: string) => void;
+  defaultProduct?: ProductType;
+  defaultLots?: number;
   quotes: Record<string, QuoteTick>;
   onSelectSymbol: (symbol: string) => void;
   onQuickOrder: (params: {
@@ -46,12 +52,19 @@ export function ScalperOptionChainPanel({
   selectedSymbol,
   ceSymbol,
   peSymbol,
+  selectedExpiry,
+  brokerConnected = false,
+  reloadTrigger = 0,
+  onChangeExpiry,
+  defaultProduct = 'MARGIN',
+  defaultLots = 1,
   quotes,
   onSelectSymbol,
   onQuickOrder,
 }: ScalperOptionChainPanelProps) {
+  const presetLots = Math.max(1, defaultLots);
   const [chain, setChain] = useState<OptionChainResponse | null>(null);
-  const [expiry, setExpiry] = useState<string>('');
+  const [expiry, setExpiry] = useState<string>(selectedExpiry || '');
   const [metricCol, setMetricCol] = useState<ChainMetricCol>('OI');
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -71,6 +84,14 @@ export function ScalperOptionChainPanel({
     lastCenteredKeyRef.current = '';
   }, [effectiveUnderlying]);
 
+  // Sync expiry whenever Chart 1's Expiry Date selector changes externally
+  useEffect(() => {
+    if (selectedExpiry && selectedExpiry !== expiry) {
+      lastCenteredKeyRef.current = '';
+      setExpiry(selectedExpiry);
+    }
+  }, [selectedExpiry]);
+
   const loadChain = async (u: string, exp?: string) => {
     const reqId = ++requestIdRef.current;
     setLoading(true);
@@ -79,7 +100,7 @@ export function ScalperOptionChainPanel({
       const data = await api.getOptionChain(u, exp || undefined);
       if (reqId !== requestIdRef.current) return;
       if (!data || !Array.isArray(data.rows) || data.rows.length === 0) {
-        throw new Error('Live Fyers Option Chain returned no strikes.');
+        throw new Error('Live Option Chain returned no strikes.');
       }
       setChain(data);
       const expiries = Array.isArray(data.expiries) ? data.expiries : [];
@@ -100,7 +121,7 @@ export function ScalperOptionChainPanel({
       void loadChain(effectiveUnderlying, expiry || undefined);
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [effectiveUnderlying, expiry]);
+  }, [effectiveUnderlying, expiry, brokerConnected, reloadTrigger]);
 
   // Auto-scroll ATM strike to center whenever underlying or expiry loads
   useEffect(() => {
@@ -140,8 +161,10 @@ export function ScalperOptionChainPanel({
             <select
               value={expiry || chain.expiry}
               onChange={(e) => {
+                const nextExp = e.target.value;
                 lastCenteredKeyRef.current = '';
-                setExpiry(e.target.value);
+                setExpiry(nextExp);
+                onChangeExpiry?.(nextExp);
               }}
               aria-label="Option Chain Expiry"
               className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer"
@@ -298,11 +321,11 @@ export function ScalperOptionChainPanel({
                               onQuickOrder({
                                 symbol: row.ce.symbol,
                                 side: 'BUY',
-                                qty: chain.lotSize,
-                                product: 'MARGIN',
+                                qty: chain.lotSize * presetLots,
+                                product: defaultProduct,
                               })
                             }
-                            title={`Buy 1 lot ${row.strike} CE (${mode})`}
+                            title={`Buy ${presetLots} lot(s) ${row.strike} CE (${mode})`}
                             className="px-1 py-0.2 rounded bg-emerald-600 text-white text-[8px] font-sans font-bold cursor-pointer"
                           >
                             B
@@ -313,11 +336,11 @@ export function ScalperOptionChainPanel({
                               onQuickOrder({
                                 symbol: row.ce.symbol,
                                 side: 'SELL',
-                                qty: chain.lotSize,
-                                product: 'MARGIN',
+                                qty: chain.lotSize * presetLots,
+                                product: defaultProduct,
                               })
                             }
-                            title={`Sell 1 lot ${row.strike} CE (${mode})`}
+                            title={`Sell ${presetLots} lot(s) ${row.strike} CE (${mode})`}
                             className="px-1 py-0.2 rounded bg-rose-600 text-white text-[8px] font-sans font-bold cursor-pointer"
                           >
                             S
@@ -371,11 +394,11 @@ export function ScalperOptionChainPanel({
                               onQuickOrder({
                                 symbol: row.pe.symbol,
                                 side: 'BUY',
-                                qty: chain.lotSize,
-                                product: 'MARGIN',
+                                qty: chain.lotSize * presetLots,
+                                product: defaultProduct,
                               })
                             }
-                            title={`Buy 1 lot ${row.strike} PE (${mode})`}
+                            title={`Buy ${presetLots} lot(s) ${row.strike} PE (${mode})`}
                             className="px-1 py-0.2 rounded bg-emerald-600 text-white text-[8px] font-sans font-bold cursor-pointer"
                           >
                             B
@@ -386,11 +409,11 @@ export function ScalperOptionChainPanel({
                               onQuickOrder({
                                 symbol: row.pe.symbol,
                                 side: 'SELL',
-                                qty: chain.lotSize,
-                                product: 'MARGIN',
+                                qty: chain.lotSize * presetLots,
+                                product: defaultProduct,
                               })
                             }
-                            title={`Sell 1 lot ${row.strike} PE (${mode})`}
+                            title={`Sell ${presetLots} lot(s) ${row.strike} PE (${mode})`}
                             className="px-1 py-0.2 rounded bg-rose-600 text-white text-[8px] font-sans font-bold cursor-pointer"
                           >
                             S

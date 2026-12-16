@@ -23,10 +23,16 @@ import {
   type PendingLiveReview,
 } from './components/BrokerAndSafetyModals.tsx';
 import { BrokerSelectionPage } from './components/BrokerSelectionPage.tsx';
-import { ChartPanel } from './components/ChartPanel.tsx';
+import { ChartPanel, type ChartIndexOption } from './components/ChartPanel.tsx';
 import { IvChartsWidget } from './components/IvChartsWidget.tsx';
 import { LeftExecutionPane } from './components/LeftExecutionPane.tsx';
+import {
+  DEFAULT_SCALPER_PRESETS,
+  OrderPresetsModal,
+  type ScalperOrderPresets,
+} from './components/OrderPresetsModal.tsx';
 import { PriceLadderPanel } from './components/PriceLadderPanel.tsx';
+import { ProScalperTerminal } from './components/ProScalperTerminal.tsx';
 import { ScalperModeWorkspace } from './components/ScalperModeWorkspace.tsx';
 import { StrategyBuilderWidget } from './components/StrategyBuilderWidget.tsx';
 import { TopTerminalBar, type VisibleWidgets } from './components/TopTerminalBar.tsx';
@@ -39,8 +45,25 @@ interface ToastItem {
   tone: 'info' | 'success' | 'error';
 }
 
-function getSpotSymbolForUnderlying(underlying: string): string {
-  switch (underlying.toUpperCase()) {
+const DEFAULT_CHART_INDICES: ChartIndexOption[] = [
+  { label: 'NIFTY', underlying: 'NIFTY', symbol: 'NSE:NIFTY50-INDEX', exchange: 'NSE' },
+  { label: 'BANKNIFTY', underlying: 'BANKNIFTY', symbol: 'NSE:NIFTYBANK-INDEX', exchange: 'NSE' },
+  { label: 'SENSEX', underlying: 'SENSEX', symbol: 'BSE:SENSEX-INDEX', exchange: 'BSE' },
+  { label: 'BANKEX', underlying: 'BANKEX', symbol: 'BSE:BANKEX-INDEX', exchange: 'BSE' },
+  { label: 'FINNIFTY', underlying: 'FINNIFTY', symbol: 'NSE:FINNIFTY-INDEX', exchange: 'NSE' },
+  { label: 'MIDCAPNIFTY', underlying: 'MIDCPNIFTY', symbol: 'NSE:MIDCPNIFTY-INDEX', exchange: 'NSE' },
+  { label: 'CRUDE OIL', underlying: 'CRUDEOIL', symbol: 'MCX:CRUDEOIL26DECFUT', exchange: 'MCX' },
+  { label: 'NATURAL GAS', underlying: 'NATURALGAS', symbol: 'MCX:NATURALGAS26DECFUT', exchange: 'MCX' },
+];
+
+function getSpotSymbolForUnderlying(
+  underlying: string,
+  indexList: ChartIndexOption[] = DEFAULT_CHART_INDICES,
+): string {
+  const u = underlying.toUpperCase();
+  const matched = indexList.find((item) => item.underlying.toUpperCase() === u);
+  if (matched) return matched.symbol;
+  switch (u) {
     case 'BANKNIFTY':
       return 'NSE:NIFTYBANK-INDEX';
     case 'FINNIFTY':
@@ -51,6 +74,10 @@ function getSpotSymbolForUnderlying(underlying: string): string {
       return 'BSE:SENSEX-INDEX';
     case 'BANKEX':
       return 'BSE:BANKEX-INDEX';
+    case 'CRUDEOIL':
+      return 'MCX:CRUDEOIL26DECFUT';
+    case 'NATURALGAS':
+      return 'MCX:NATURALGAS26DECFUT';
     case 'INDIAVIX':
       return 'NSE:INDIAVIX-INDEX';
     case 'NIFTY':
@@ -62,12 +89,16 @@ function getSpotSymbolForUnderlying(underlying: string): string {
 export default function App() {
   const [view, setView] = useState<'auth' | 'broker-select' | 'terminal'>('auth');
   const [deskMode, setDeskMode] = useState<'STANDARD' | 'SCALPER'>('STANDARD');
+  const [scalperProMode, setScalperProMode] = useState<boolean>(false);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [mode, setMode] = useState<TradingMode>('PAPER');
   const [theme, setTheme] = useState<'dark' | 'light'>('light');
   const [snapshot, setSnapshot] = useState<TerminalSnapshot | null>(null);
   const [quotes, setQuotes] = useState<Record<string, QuoteTick>>({});
   const [instrumentMap, setInstrumentMap] = useState<Record<string, Instrument>>({});
+  const [chartIndices, setChartIndices] = useState<ChartIndexOption[]>(DEFAULT_CHART_INDICES);
+  const [availableExpiries, setAvailableExpiries] = useState<string[]>([]);
+  const [selectedExpiry, setSelectedExpiry] = useState<string>('');
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('ws-scalper');
   const [blotterTab, setBlotterTab] = useState<BlotterTab>('POSITIONS');
   const [spotTimeframe, setSpotTimeframe] = useState<'1m' | '3m' | '5m' | '15m' | '1D'>('5m');
@@ -82,6 +113,10 @@ export default function App() {
   const [wsState, setWsState] = useState<'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED'>(
     'DISCONNECTED',
   );
+  const [lastLiveTickAt, setLastLiveTickAt] = useState<number>(0);
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [liveReloadKey, setLiveReloadKey] = useState<number>(0);
+  const [extraProSymbols, setExtraProSymbols] = useState<string[]>([]);
 
   // Strategy / Basket state
   const [basketLegs, setBasketLegs] = useState<BasketLeg[]>([]);
@@ -91,12 +126,31 @@ export default function App() {
   const [liveUnlockOpen, setLiveUnlockOpen] = useState(false);
   const [safetyModalOpen, setSafetyModalOpen] = useState(false);
   const [killModalOpen, setKillModalOpen] = useState(false);
+  const [orderPresetsOpen, setOrderPresetsOpen] = useState(false);
+  const [scalperPresets, setScalperPresets] = useState<ScalperOrderPresets>(() => {
+    try {
+      const saved = window.localStorage.getItem('strikex_scalper_order_presets_v1');
+      if (saved) {
+        return { ...DEFAULT_SCALPER_PRESETS, ...(JSON.parse(saved) as Partial<ScalperOrderPresets>) };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_SCALPER_PRESETS;
+  });
   const [pendingLiveReview, setPendingLiveReview] = useState<PendingLiveReview | null>(null);
   const [liveSubmitting, setLiveSubmitting] = useState(false);
 
-  // Notifications
+  // Notifications & live feed telemetry refs
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const streamRef = useRef<TerminalStreamClient | null>(null);
+  const lastLiveTickAtRef = useRef<number>(0);
+  const subscribedSymbolsRef = useRef<string[]>([]);
+  const prevConnectedKeyRef = useRef<string>('');
+  const tokenExpiredToastAtRef = useRef<number>(0);
+  const lastDegradedErrorRef = useRef<{ msg: string; at: number }>({ msg: '', at: 0 });
+  const wsStateRef = useRef<'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED'>('DISCONNECTED');
+  wsStateRef.current = wsState;
 
   // Sync Tailwind dark class on <html>
   useEffect(() => {
@@ -129,7 +183,7 @@ export default function App() {
     [mode, activeWorkspaceId, notify],
   );
 
-  // Load initial instrument catalog and snapshot once authenticated
+  // Load initial instrument catalog, live 8-index list (incl. MCX front-month futures), and snapshot once authenticated
   useEffect(() => {
     if (!user) return;
     void loadSnapshot(mode);
@@ -139,6 +193,14 @@ export default function App() {
         const m: Record<string, Instrument> = {};
         for (const i of res.instruments) m[i.symbol] = i;
         setInstrumentMap((prev) => ({ ...prev, ...m }));
+      })
+      .catch(() => {});
+    api
+      .getUnderlyings()
+      .then((res) => {
+        if (Array.isArray(res?.underlyings) && res.underlyings.length > 0) {
+          setChartIndices(res.underlyings);
+        }
       })
       .catch(() => {});
   }, [user, mode]);
@@ -153,7 +215,12 @@ export default function App() {
   const selectedSymbol = activeWorkspace?.symbol ?? 'NSE:NIFTY50-INDEX';
   const selectedUnderlying = activeWorkspace?.underlying ?? 'NIFTY';
   const selectedTimeframe = activeWorkspace?.timeframe ?? '5m';
-  const spotSymbol = getSpotSymbolForUnderlying(selectedUnderlying);
+  const spotSymbol = getSpotSymbolForUnderlying(selectedUnderlying, chartIndices);
+  const isLiveFeedConnected = Boolean(
+    snapshot?.liveFeedConnected ?? snapshot?.brokerStatus.connected,
+  );
+  const effectiveLiveProvider =
+    snapshot?.liveFeedProvider ?? snapshot?.brokerStatus.broker ?? null;
 
   // Derive paired CE & PE option contracts for the same strike/expiry (used in Scalper Mode dual charts)
   const { ceSymbol, peSymbol } = useMemo(() => {
@@ -178,21 +245,127 @@ export default function App() {
     };
   }, [selectedSymbol, selectedUnderlying, spotSymbol, instrumentMap]);
 
-  // Auto-upgrade legacy fake 26DEC symbols or index-only scalper workspaces to the real live Fyers ATM CE contract
+  const mergeQuoteTick = useCallback((tick: QuoteTick | undefined | null) => {
+    if (!tick || !tick.symbol) return;
+    setQuotes((prev) => ({ ...prev, [tick.symbol]: tick }));
+    if (
+      tick.ltp > 0 &&
+      (tick.feedSource === 'FYERS_LIVE' || tick.feedSource === 'UPSTOX_LIVE')
+    ) {
+      const now = Date.now();
+      lastLiveTickAtRef.current = now;
+      setLastLiveTickAt(now);
+      setFeedError(null);
+    }
+  }, []);
+
+  const hydrateOptionChainContracts = useCallback((chain: import('../shared/types.ts').OptionChainResponse) => {
+    if (!Array.isArray(chain?.rows) || chain.rows.length === 0) return;
+    const inferExchange = (sym: string): 'NSE' | 'BSE' | 'MCX' => {
+      if (sym.startsWith('MCX:')) return 'MCX';
+      if (sym.startsWith('BSE:')) return 'BSE';
+      return 'NSE';
+    };
+    setInstrumentMap((prev) => {
+      const next = { ...prev };
+      for (const row of chain.rows) {
+        if (row.ce.symbol) {
+          next[row.ce.symbol] = {
+            symbol: row.ce.symbol,
+            displayName: `${chain.underlying} ${chain.expiry} ${row.strike} CE`,
+            underlying: chain.underlying,
+            exchange: inferExchange(row.ce.symbol),
+            segment: 'FO',
+            instrumentType: 'CE',
+            lotSize: chain.lotSize,
+            tickSize: 0.05,
+            freezeQty: chain.freezeQty,
+            expiry: chain.expiry,
+            strike: row.strike,
+            optionType: 'CE',
+            basePrice: row.ce.ltp || 0.05,
+          };
+        }
+        if (row.pe.symbol) {
+          next[row.pe.symbol] = {
+            symbol: row.pe.symbol,
+            displayName: `${chain.underlying} ${chain.expiry} ${row.strike} PE`,
+            underlying: chain.underlying,
+            exchange: inferExchange(row.pe.symbol),
+            segment: 'FO',
+            instrumentType: 'PE',
+            lotSize: chain.lotSize,
+            tickSize: 0.05,
+            freezeQty: chain.freezeQty,
+            expiry: chain.expiry,
+            strike: row.strike,
+            optionType: 'PE',
+            basePrice: row.pe.ltp || 0.05,
+          };
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  // Keep Expiry Date dropdown populated for the currently active underlying
+  useEffect(() => {
+    if (!user || !isLiveFeedConnected) return;
+    if (!selectedUnderlying || selectedUnderlying === 'INDIAVIX') return;
+    let cancelled = false;
+    api
+      .getOptionChain(selectedUnderlying, activeWorkspace?.expiry || undefined)
+      .then((chain) => {
+        if (cancelled) return;
+        if (Array.isArray(chain?.expiries) && chain.expiries.length > 0) {
+          setAvailableExpiries(chain.expiries);
+        }
+        if (chain?.expiry) {
+          setSelectedExpiry(chain.expiry);
+        }
+        hydrateOptionChainContracts(chain);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user,
+    isLiveFeedConnected,
+    effectiveLiveProvider,
+    selectedUnderlying,
+    activeWorkspace?.expiry,
+    hydrateOptionChainContracts,
+  ]);
+
+  // Auto-upgrade legacy fake symbols, cross-broker option formats, or index-only scalper workspaces to the real live broker ATM CE contract
   const autoResolvedKeyRef = useRef<string>('');
   useEffect(() => {
     if (!user || !snapshot || !activeWorkspace) return;
-    if (!snapshot.brokerStatus.connected) return;
-    const isLegacyFake = /26DEC|02JAN|03JAN|09JAN|10JAN|30JAN|31JAN|27FEB/i.test(selectedSymbol);
+    if (!isLiveFeedConnected) return;
+    const activeFeedBroker = effectiveLiveProvider ?? snapshot.brokerStatus.broker;
+    const isLegacyFake =
+      !selectedSymbol.startsWith('MCX:') &&
+      /02JAN|03JAN|09JAN|10JAN|30JAN|31JAN|27FEB/i.test(selectedSymbol);
+    const isOptionSym = selectedSymbol.endsWith('CE') || selectedSymbol.endsWith('PE');
+    const isUpstoxCanonical =
+      isOptionSym && /:(?:NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|BANKEX)\d{6}\d+(?:CE|PE)$/i.test(selectedSymbol);
+    const isCrossBrokerMismatch =
+      isOptionSym &&
+      !selectedSymbol.startsWith('MCX:') &&
+      ((activeFeedBroker === 'UPSTOX' && !isUpstoxCanonical) ||
+        (activeFeedBroker === 'FYERS' && isUpstoxCanonical));
+    const inScalper = deskMode === 'SCALPER' || activeWorkspace.layout === 'SCALPER';
     const needsLiveOption =
       isLegacyFake ||
-      (activeWorkspace.layout === 'SCALPER' &&
+      isCrossBrokerMismatch ||
+      (inScalper &&
         selectedSymbol.endsWith('-INDEX') &&
         selectedUnderlying !== 'INDIAVIX');
     if (!needsLiveOption) return;
 
     const u = selectedUnderlying === 'INDIAVIX' ? 'NIFTY' : selectedUnderlying;
-    const key = `${activeWorkspace.id}:${u}:${selectedSymbol}`;
+    const key = `${activeFeedBroker}:${activeWorkspace.id}:${deskMode}:${u}:${selectedSymbol}`;
     if (autoResolvedKeyRef.current === key) return;
     autoResolvedKeyRef.current = key;
 
@@ -204,55 +377,23 @@ export default function App() {
         const atm = chain.rows.find((r) => r.isAtm) ?? chain.rows[Math.floor(chain.rows.length / 2)];
         if (!atm?.ce?.symbol) return;
 
-        // Hydrate instrument map with live Fyers option contracts immediately
-        setInstrumentMap((prev) => {
-          const next = { ...prev };
-          for (const row of chain.rows) {
-            if (row.ce.symbol) {
-              next[row.ce.symbol] = {
-                symbol: row.ce.symbol,
-                displayName: `${chain.underlying} ${chain.expiry} ${row.strike} CE`,
-                underlying: chain.underlying,
-                exchange: row.ce.symbol.startsWith('BSE:') ? 'BSE' : 'NSE',
-                segment: 'FO',
-                instrumentType: 'CE',
-                lotSize: chain.lotSize,
-                tickSize: 0.05,
-                freezeQty: chain.freezeQty,
-                expiry: chain.expiry,
-                strike: row.strike,
-                optionType: 'CE',
-                basePrice: row.ce.ltp || 0.05,
-              };
-            }
-            if (row.pe.symbol) {
-              next[row.pe.symbol] = {
-                symbol: row.pe.symbol,
-                displayName: `${chain.underlying} ${chain.expiry} ${row.strike} PE`,
-                underlying: chain.underlying,
-                exchange: row.pe.symbol.startsWith('BSE:') ? 'BSE' : 'NSE',
-                segment: 'FO',
-                instrumentType: 'PE',
-                lotSize: chain.lotSize,
-                tickSize: 0.05,
-                freezeQty: chain.freezeQty,
-                expiry: chain.expiry,
-                strike: row.strike,
-                optionType: 'PE',
-                basePrice: row.pe.ltp || 0.05,
-              };
-            }
-          }
-          return next;
-        });
+        hydrateOptionChainContracts(chain);
+        if (Array.isArray(chain.expiries) && chain.expiries.length > 0) {
+          setAvailableExpiries(chain.expiries);
+        }
+        if (chain.expiry) {
+          setSelectedExpiry(chain.expiry);
+        }
 
         setSnapshot((prev) => {
           if (!prev) return prev;
           const updatedTabs = prev.workspaces.map((tab) =>
-            tab.id === activeWorkspace.id ? { ...tab, symbol: atm.ce.symbol, underlying: u } : tab,
+            tab.id === activeWorkspace.id
+              ? { ...tab, symbol: atm.ce.symbol, underlying: u, expiry: chain.expiry }
+              : tab,
           );
           const cleanedWatchlist = prev.watchlist.filter(
-            (s) => !/26DEC|02JAN|03JAN|09JAN|10JAN|30JAN|31JAN|27FEB/i.test(s),
+            (s) => s.startsWith('MCX:') || !/02JAN|03JAN|09JAN|10JAN|30JAN|31JAN|27FEB/i.test(s),
           );
           const nextWatchlist = cleanedWatchlist.includes(atm.ce.symbol)
             ? cleanedWatchlist
@@ -260,6 +401,16 @@ export default function App() {
           void api.saveWorkspace({ workspaces: updatedTabs, watchlist: nextWatchlist });
           return { ...prev, workspaces: updatedTabs, watchlist: nextWatchlist };
         });
+
+        // Immediately pre-fetch live 5-level depth for both paired Call & Put contracts
+        void api.getDepth(atm.ce.symbol).then((res) => {
+          if (!cancelled) mergeQuoteTick(res.quote);
+        }).catch(() => {});
+        if (atm.pe?.symbol) {
+          void api.getDepth(atm.pe.symbol).then((res) => {
+            if (!cancelled) mergeQuoteTick(res.quote);
+          }).catch(() => {});
+        }
       })
       .catch(() => {
         autoResolvedKeyRef.current = '';
@@ -268,7 +419,18 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [user, snapshot?.brokerStatus.connected, activeWorkspace?.id, activeWorkspace?.layout, selectedSymbol, selectedUnderlying]);
+  }, [
+    user,
+    deskMode,
+    isLiveFeedConnected,
+    effectiveLiveProvider,
+    activeWorkspace?.id,
+    activeWorkspace?.layout,
+    selectedSymbol,
+    selectedUnderlying,
+    hydrateOptionChainContracts,
+    mergeQuoteTick,
+  ]);
 
   useEffect(() => {
     if (!user) return;
@@ -293,11 +455,26 @@ export default function App() {
     if (!user) return;
     const stream = new TerminalStreamClient({
       onTicks: (ticks) => {
+        let gotLiveTick = false;
         setQuotes((prev) => {
           const next = { ...prev };
-          for (const t of ticks) next[t.symbol] = t;
+          for (const t of ticks) {
+            next[t.symbol] = t;
+            if (
+              t.ltp > 0 &&
+              (t.feedSource === 'FYERS_LIVE' || t.feedSource === 'UPSTOX_LIVE')
+            ) {
+              gotLiveTick = true;
+            }
+          }
           return next;
         });
+        if (gotLiveTick) {
+          const now = Date.now();
+          lastLiveTickAtRef.current = now;
+          setLastLiveTickAt(now);
+          setFeedError(null);
+        }
       },
       onEvent: (event) => {
         if (event.type === 'ORDER_FILL') {
@@ -329,6 +506,40 @@ export default function App() {
         } else if (event.type === 'KILL_SWITCH') {
           notify('Emergency Kill Switch activated — orders blocked & cancelled.', 'error');
           void loadSnapshot();
+        } else if (event.type === 'BROKER_FEED_STATUS') {
+          const statusPayload = event.payload as {
+            status?: 'LIVE' | 'DEGRADED' | 'TOKEN_EXPIRED' | 'DISCONNECTED';
+            lastTickAt?: number;
+            lastError?: string | null;
+          };
+          if (statusPayload?.status === 'TOKEN_EXPIRED') {
+            setFeedError(statusPayload.lastError || 'Broker session expired — reconnect.');
+            const now = Date.now();
+            if (now - tokenExpiredToastAtRef.current > 30_000) {
+              tokenExpiredToastAtRef.current = now;
+              notify(
+                statusPayload.lastError ||
+                  'Broker daily session token expired. Reconnect in Broker Settings.',
+                'error',
+              );
+            }
+            void loadSnapshot();
+          } else if (statusPayload?.status === 'DEGRADED') {
+            const msg = statusPayload.lastError || 'Broker live feed temporarily degraded.';
+            setFeedError(msg);
+            const now = Date.now();
+            if (lastDegradedErrorRef.current.msg !== msg || now - lastDegradedErrorRef.current.at > 30_000) {
+              lastDegradedErrorRef.current = { msg, at: now };
+              notify(`Live Feed Error: ${msg}`, 'error');
+            }
+          } else if (statusPayload?.status === 'LIVE') {
+            setFeedError(null);
+            lastDegradedErrorRef.current = { msg: '', at: 0 };
+            if (statusPayload.lastTickAt && statusPayload.lastTickAt > lastLiveTickAtRef.current) {
+              lastLiveTickAtRef.current = statusPayload.lastTickAt;
+              setLastLiveTickAt(statusPayload.lastTickAt);
+            }
+          }
         } else if (event.type === 'STATE_SYNC' || event.type === 'WS_RECONNECTED') {
           void loadSnapshot();
         }
@@ -343,9 +554,10 @@ export default function App() {
     };
   }, [user]);
 
-  // Keep WS symbol subscriptions synced with watchlist, all major indices, spot chart, CE/PE pair, positions, and active contract
+  // Keep WS symbol subscriptions synced with watchlist, all major indices, spot chart, CE/PE pair, positions, active contract, and broker/WS status
+  const extraProKey = extraProSymbols.join(',');
   useEffect(() => {
-    if (!streamRef.current || !snapshot) return;
+    if (!snapshot) return;
     const subs = new Set<string>([
       'NSE:NIFTY50-INDEX',
       'NSE:NIFTYBANK-INDEX',
@@ -358,12 +570,127 @@ export default function App() {
       selectedSymbol,
       ceSymbol,
       peSymbol,
+      ...extraProSymbols,
       ...snapshot.watchlist,
       ...snapshot.positions.map((p) => p.symbol),
       ...snapshot.orders.slice(0, 20).map((o) => o.symbol),
     ]);
-    streamRef.current.updateSubscriptions(Array.from(subs), selectedSymbol);
-  }, [snapshot?.watchlist, snapshot?.positions.length, selectedSymbol, spotSymbol, ceSymbol, peSymbol]);
+    const list = Array.from(subs).filter(Boolean);
+    subscribedSymbolsRef.current = list;
+    if (streamRef.current && wsState === 'CONNECTED') {
+      streamRef.current.updateSubscriptions(list, selectedSymbol);
+    }
+  }, [
+    snapshot?.watchlist,
+    snapshot?.positions.length,
+    snapshot?.orders.length,
+    isLiveFeedConnected,
+    effectiveLiveProvider,
+    wsState,
+    selectedSymbol,
+    spotSymbol,
+    ceSymbol,
+    peSymbol,
+    extraProKey,
+  ]);
+
+  // Auto-reload charts, option chain, analytics, and depth whenever live data feed connects or switches
+  useEffect(() => {
+    if (!snapshot) return;
+    const key = `${effectiveLiveProvider ?? ''}:${isLiveFeedConnected}`;
+    if (isLiveFeedConnected && prevConnectedKeyRef.current !== key) {
+      setFeedError(null);
+      setLiveReloadKey((n) => n + 1);
+    }
+    if (!isLiveFeedConnected) {
+      lastLiveTickAtRef.current = 0;
+      setLastLiveTickAt(0);
+    }
+    prevConnectedKeyRef.current = key;
+  }, [isLiveFeedConnected, effectiveLiveProvider]);
+
+  // Adaptive HTTP Live Quote Sync fallback: guarantees live streaming even if reverse-proxy WS frames stall or reconnect
+  useEffect(() => {
+    if (!user || view !== 'terminal' || !isLiveFeedConnected) return;
+    let cancelled = false;
+
+    const syncQuotes = async (force = false) => {
+      const syms = subscribedSymbolsRef.current;
+      if (syms.length === 0) return;
+      const stale = Date.now() - lastLiveTickAtRef.current > 2200;
+      if (!force && wsStateRef.current === 'CONNECTED' && !stale) return;
+
+      try {
+        const res = await api.getQuotes(syms);
+        if (cancelled) return;
+        if (Array.isArray(res.quotes) && res.quotes.length > 0) {
+          let gotLive = false;
+          setQuotes((prev) => {
+            const next = { ...prev };
+            for (const q of res.quotes) {
+              next[q.symbol] = q;
+              if (
+                q.ltp > 0 &&
+                (q.feedSource === 'FYERS_LIVE' || q.feedSource === 'UPSTOX_LIVE')
+              ) {
+                gotLive = true;
+              }
+            }
+            return next;
+          });
+          if (gotLive) {
+            const now = Date.now();
+            lastLiveTickAtRef.current = now;
+            setLastLiveTickAt(now);
+            setFeedError(null);
+          }
+        }
+        if (res.feedStatus?.status === 'TOKEN_EXPIRED') {
+          setFeedError(res.feedStatus.lastError || 'Broker session expired — reconnect.');
+          const now = Date.now();
+          if (now - tokenExpiredToastAtRef.current > 30_000) {
+            tokenExpiredToastAtRef.current = now;
+            notify(
+              res.feedStatus.lastError || 'Broker session token expired — please reconnect.',
+              'error',
+            );
+          }
+          void loadSnapshot(mode);
+        } else if (res.feedStatus?.status === 'DEGRADED') {
+          const msg = res.feedStatus.lastError || 'Broker live feed temporarily degraded.';
+          setFeedError(msg);
+          const now = Date.now();
+          if (lastDegradedErrorRef.current.msg !== msg || now - lastDegradedErrorRef.current.at > 30_000) {
+            lastDegradedErrorRef.current = { msg, at: now };
+            notify(`Live Feed Error: ${msg}`, 'error');
+          }
+        } else if (res.feedStatus?.status === 'LIVE') {
+          setFeedError(null);
+          lastDegradedErrorRef.current = { msg: '', at: 0 };
+        }
+      } catch {
+        // retry on next 1.5s interval
+      }
+    };
+
+    void syncQuotes(true);
+    const timer = window.setInterval(() => {
+      void syncQuotes(false);
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    user,
+    view,
+    mode,
+    isLiveFeedConnected,
+    effectiveLiveProvider,
+    loadSnapshot,
+    notify,
+  ]);
 
   // Periodically refresh MTM snapshot smoothly while open positions exist
   useEffect(() => {
@@ -375,17 +702,160 @@ export default function App() {
     return () => window.clearInterval(t);
   }, [user, mode, snapshot?.positions.length, loadSnapshot]);
 
-  // Workspace mutation helper
-  const updateActiveWorkspace = useCallback(
-    (patch: Partial<WorkspaceTab>) => {
-      if (!snapshot || !activeWorkspace) return;
-      const updatedTabs = snapshot.workspaces.map((tab) =>
-        tab.id === activeWorkspace.id ? { ...tab, ...patch } : tab,
+  // Automatically pull live 5-level market depth whenever active ladder contract or paired CE/PE changes
+  useEffect(() => {
+    if (!user || !isLiveFeedConnected) return;
+    const targets = new Set<string>();
+    if (selectedSymbol && !selectedSymbol.endsWith('-INDEX')) targets.add(selectedSymbol);
+    if (deskMode === 'SCALPER') {
+      if (ceSymbol && !ceSymbol.endsWith('-INDEX')) targets.add(ceSymbol);
+      if (peSymbol && !peSymbol.endsWith('-INDEX')) targets.add(peSymbol);
+    }
+    if (targets.size === 0) return;
+
+    let cancelled = false;
+    for (const sym of targets) {
+      void api
+        .getDepth(sym)
+        .then((res) => {
+          if (!cancelled) mergeQuoteTick(res.quote);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user,
+    isLiveFeedConnected,
+    effectiveLiveProvider,
+    deskMode,
+    selectedSymbol,
+    ceSymbol,
+    peSymbol,
+    mergeQuoteTick,
+  ]);
+
+  // Workspace mutation helper (functional update to avoid stale closures during async chain switches)
+  const activeWorkspaceIdRef = useRef<string>('');
+  activeWorkspaceIdRef.current = activeWorkspace?.id ?? '';
+
+  const updateActiveWorkspace = useCallback((patch: Partial<WorkspaceTab>) => {
+    setSnapshot((prev) => {
+      if (!prev || prev.workspaces.length === 0) return prev;
+      const targetId = activeWorkspaceIdRef.current || prev.workspaces[0].id;
+      const updatedTabs = prev.workspaces.map((tab) =>
+        tab.id === targetId ? { ...tab, ...patch } : tab,
       );
-      setSnapshot({ ...snapshot, workspaces: updatedTabs });
       void api.saveWorkspace({ workspaces: updatedTabs });
+      return { ...prev, workspaces: updatedTabs };
+    });
+  }, []);
+
+  const indexSwitchSeqRef = useRef(0);
+  const selectedSymbolRef = useRef(selectedSymbol);
+  selectedSymbolRef.current = selectedSymbol;
+
+  const handleChangeIndex = useCallback(
+    (underlying: string, _indexSymbol: string) => {
+      const u = underlying.toUpperCase();
+      const seq = ++indexSwitchSeqRef.current;
+      const preferPut = selectedSymbolRef.current.endsWith('PE');
+      setAvailableExpiries([]);
+      setSelectedExpiry('');
+      updateActiveWorkspace({ underlying: u, expiry: undefined });
+      if (u === 'INDIAVIX') return;
+      api
+        .getOptionChain(u)
+        .then((chain) => {
+          if (seq !== indexSwitchSeqRef.current) return;
+          if (Array.isArray(chain?.expiries) && chain.expiries.length > 0) {
+            setAvailableExpiries(chain.expiries);
+          }
+          if (chain?.expiry) {
+            setSelectedExpiry(chain.expiry);
+          }
+          if (!Array.isArray(chain?.rows) || chain.rows.length === 0) return;
+          hydrateOptionChainContracts(chain);
+          const atm =
+            chain.rows.find((r) => r.isAtm) ?? chain.rows[Math.floor(chain.rows.length / 2)];
+          if (!atm) return;
+
+          const primarySymbol =
+            preferPut && atm.pe?.symbol ? atm.pe.symbol : atm.ce?.symbol || atm.pe?.symbol;
+          if (!primarySymbol) return;
+
+          updateActiveWorkspace({ underlying: u, symbol: primarySymbol, expiry: chain.expiry });
+
+          // Immediately fetch live 5-level depth for both paired Call & Put contracts
+          const pairToFetch = [atm.ce?.symbol, atm.pe?.symbol].filter(
+            (s): s is string => Boolean(s && !s.endsWith('-INDEX')),
+          );
+          for (const optSym of pairToFetch) {
+            void api
+              .getDepth(optSym)
+              .then((res) => {
+                if (seq === indexSwitchSeqRef.current) {
+                  mergeQuoteTick(res.quote);
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
     },
-    [snapshot, activeWorkspace],
+    [updateActiveWorkspace, hydrateOptionChainContracts, mergeQuoteTick],
+  );
+
+  const handleChangeExpiry = useCallback(
+    (expiry: string) => {
+      const nextExp = expiry.trim();
+      if (!nextExp) return;
+      const u = selectedUnderlying.toUpperCase();
+      const seq = ++indexSwitchSeqRef.current;
+      const preferPut = selectedSymbolRef.current.endsWith('PE');
+      setSelectedExpiry(nextExp);
+      updateActiveWorkspace({ expiry: nextExp });
+      if (u === 'INDIAVIX') return;
+      api
+        .getOptionChain(u, nextExp)
+        .then((chain) => {
+          if (seq !== indexSwitchSeqRef.current) return;
+          if (Array.isArray(chain?.expiries) && chain.expiries.length > 0) {
+            setAvailableExpiries(chain.expiries);
+          }
+          if (chain?.expiry) {
+            setSelectedExpiry(chain.expiry);
+          }
+          if (!Array.isArray(chain?.rows) || chain.rows.length === 0) return;
+          hydrateOptionChainContracts(chain);
+          const atm =
+            chain.rows.find((r) => r.isAtm) ?? chain.rows[Math.floor(chain.rows.length / 2)];
+          if (!atm) return;
+
+          const primarySymbol =
+            preferPut && atm.pe?.symbol ? atm.pe.symbol : atm.ce?.symbol || atm.pe?.symbol;
+          if (!primarySymbol) return;
+
+          updateActiveWorkspace({ underlying: u, symbol: primarySymbol, expiry: chain.expiry });
+
+          const pairToFetch = [atm.ce?.symbol, atm.pe?.symbol].filter(
+            (s): s is string => Boolean(s && !s.endsWith('-INDEX')),
+          );
+          for (const optSym of pairToFetch) {
+            void api
+              .getDepth(optSym)
+              .then((res) => {
+                if (seq === indexSwitchSeqRef.current) {
+                  mergeQuoteTick(res.quote);
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    },
+    [selectedUnderlying, updateActiveWorkspace, hydrateOptionChainContracts, mergeQuoteTick],
   );
 
   const handleSelectSymbol = useCallback(
@@ -394,6 +864,10 @@ export default function App() {
       let underlyingPatch: string | undefined;
       if (sym.includes('NIFTYBANK') || sym.includes('BANKNIFTY')) {
         underlyingPatch = 'BANKNIFTY';
+      } else if (sym.includes('CRUDEOIL')) {
+        underlyingPatch = 'CRUDEOIL';
+      } else if (sym.includes('NATURALGAS')) {
+        underlyingPatch = 'NATURALGAS';
       } else if (sym.includes('INDIAVIX')) {
         underlyingPatch = 'INDIAVIX';
       } else {
@@ -404,30 +878,24 @@ export default function App() {
           }
         }
       }
+
+      // In Scalper Mode, selecting an index directly auto-loads that index's live ATM Call/Put + Market Depth
+      if (
+        deskMode === 'SCALPER' &&
+        sym.endsWith('-INDEX') &&
+        underlyingPatch &&
+        underlyingPatch !== 'INDIAVIX'
+      ) {
+        handleChangeIndex(underlyingPatch, sym);
+        return;
+      }
+
       updateActiveWorkspace({
         symbol: sym,
         ...(underlyingPatch ? { underlying: underlyingPatch } : {}),
       });
     },
-    [updateActiveWorkspace],
-  );
-
-  const handleChangeIndex = useCallback(
-    (underlying: string, _indexSymbol: string) => {
-      const u = underlying.toUpperCase();
-      updateActiveWorkspace({ underlying: u });
-      if (u === 'INDIAVIX') return;
-      api
-        .getOptionChain(u)
-        .then((chain) => {
-          const atm = chain.rows.find((r) => r.isAtm) ?? chain.rows[0];
-          if (atm) {
-            updateActiveWorkspace({ underlying: u, symbol: atm.ce.symbol });
-          }
-        })
-        .catch(() => {});
-    },
-    [updateActiveWorkspace],
+    [deskMode, handleChangeIndex, updateActiveWorkspace],
   );
 
   const handleAddWorkspace = () => {
@@ -506,18 +974,64 @@ export default function App() {
     triggerPrice: number;
     source: 'MANUAL' | 'LADDER' | 'BASKET' | 'BRACKET' | 'ALGO';
     bracket?: { enabled: boolean; targetPoints: number; slPoints: number; trailingPoints: number };
+    skipPresets?: boolean;
   }) => {
+    // Auto-apply saved Scalper Mode SL / Target / Trailing SL presets to new Scalper entries
+    let effectiveBracket = params.bracket;
+    if (
+      deskMode === 'SCALPER' &&
+      !params.skipPresets &&
+      !effectiveBracket?.enabled &&
+      (scalperPresets.slEnabled || scalperPresets.targetEnabled)
+    ) {
+      const refPrice = params.price > 0 ? params.price : (quotes[params.symbol]?.ltp ?? 0);
+      const toPoints = (raw: string): number => {
+        const val = Number(raw);
+        if (!Number.isFinite(val) || val <= 0) return 0;
+        if (scalperPresets.slTargetUnit === 'PERCENTAGE') {
+          return refPrice > 0 ? Math.max(0.5, Number(((refPrice * val) / 100).toFixed(2))) : val;
+        }
+        return Number(val.toFixed(2));
+      };
+      const slPoints = scalperPresets.slEnabled ? toPoints(scalperPresets.slValue) : 0;
+      const targetPoints = scalperPresets.targetEnabled ? toPoints(scalperPresets.targetValue) : 0;
+      const trailingPoints =
+        scalperPresets.slEnabled && scalperPresets.trailingSlEnabled
+          ? toPoints(scalperPresets.trailingSlValue)
+          : 0;
+      if (slPoints > 0 || targetPoints > 0) {
+        effectiveBracket = {
+          enabled: true,
+          targetPoints,
+          slPoints,
+          trailingPoints,
+        };
+      }
+    }
+
+    const orderPayload = {
+      symbol: params.symbol,
+      side: params.side,
+      orderType: params.orderType,
+      product: params.product,
+      qty: params.qty,
+      price: params.price,
+      triggerPrice: params.triggerPrice,
+      source: params.source,
+      bracket: effectiveBracket,
+    };
+
     if (mode === 'LIVE') {
       try {
         const preview = await api.previewOrder({
           mode: 'LIVE',
-          symbol: params.symbol,
-          side: params.side,
-          orderType: params.orderType,
-          product: params.product,
-          qty: params.qty,
-          price: params.price,
-          triggerPrice: params.triggerPrice,
+          symbol: orderPayload.symbol,
+          side: orderPayload.side,
+          orderType: orderPayload.orderType,
+          product: orderPayload.product,
+          qty: orderPayload.qty,
+          price: orderPayload.price,
+          triggerPrice: orderPayload.triggerPrice,
         });
         if (!preview.valid) {
           notify(preview.errors[0] || 'Order blocked by pre-trade risk validation.', 'error');
@@ -525,7 +1039,7 @@ export default function App() {
         }
         setPendingLiveReview({
           kind: 'SINGLE',
-          single: { ...params, preview },
+          single: { ...orderPayload, preview },
         });
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Preview failed.', 'error');
@@ -537,7 +1051,7 @@ export default function App() {
     try {
       const res = await api.submitOrder({
         mode: 'PAPER',
-        ...params,
+        ...orderPayload,
       });
       setSnapshot(res.snapshot);
       if (res.warnings && res.warnings.length > 0) {
@@ -642,6 +1156,7 @@ export default function App() {
       price: 0,
       triggerPrice: 0,
       source: 'MANUAL',
+      skipPresets: true,
     });
   };
 
@@ -727,7 +1242,9 @@ export default function App() {
           onOpenFyersModal={() => setBrokerModalOpen(true)}
           onNotify={notify}
           onEnterTerminal={(brokerName) => {
+            autoResolvedKeyRef.current = '';
             void loadSnapshot(mode);
+            setLiveReloadKey((n) => n + 1);
             notify(`${brokerName} selected — StrikeX Terminal ready.`, 'success');
             setView('terminal');
           }}
@@ -748,7 +1265,7 @@ export default function App() {
               try {
                 const updatedSnap = await api.getSnapshot(mode);
                 setSnapshot(updatedSnap);
-                if (updatedSnap.brokerStatus.connected) {
+                if (updatedSnap.liveFeedConnected ?? updatedSnap.brokerStatus.connected) {
                   setBrokerModalOpen(false);
                   setView('terminal');
                 }
@@ -819,8 +1336,74 @@ export default function App() {
     (visibleWidgets.charts ? 1 : 0) +
     (visibleWidgets.strategy ? 1 : 0);
 
+  const handleCancelAllOpenOrders = async () => {
+    if (!snapshot) return;
+    const working = snapshot.orders.filter(
+      (o) => o.status === 'OPEN' || o.status === 'PARTIALLY_FILLED' || o.status === 'PENDING',
+    );
+    if (working.length === 0) {
+      notify('No open orders to cancel.', 'info');
+      return;
+    }
+    try {
+      await Promise.all(working.map((o) => api.cancelOrder(o.id)));
+      await loadSnapshot();
+      notify(`Cancelled ${working.length} open order(s).`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to cancel open orders.', 'error');
+    }
+  };
+
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col ox-bg ox-text select-none">
+      {deskMode === 'SCALPER' && scalperProMode ? (
+        <ProScalperTerminal
+          user={user}
+          mode={mode}
+          snapshot={snapshot}
+          quotes={quotes}
+          instrumentMap={instrumentMap}
+          selectedSymbol={selectedSymbol}
+          spotSymbol={spotSymbol}
+          ceSymbol={ceSymbol}
+          peSymbol={peSymbol}
+          indexOptions={chartIndices}
+          expiries={availableExpiries}
+          selectedExpiry={selectedExpiry}
+          scalperPresets={scalperPresets}
+          availableFunds={availableFunds}
+          brokerConnected={isLiveFeedConnected}
+          reloadTrigger={liveReloadKey}
+          lastLiveTickAt={lastLiveTickAt}
+          onExtraSymbolsChange={setExtraProSymbols}
+          onSelectSymbol={handleSelectSymbol}
+          onChangeIndex={handleChangeIndex}
+          onChangeExpiry={handleChangeExpiry}
+          onSwitchMode={handleSwitchMode}
+          onOpenOrderPresets={() => setOrderPresetsOpen(true)}
+          onPlaceOrder={(params) => void submitOrReviewOrder(params)}
+          onCancelOrder={async (id) => {
+            try {
+              await api.cancelOrder(id);
+              await loadSnapshot();
+              notify('Order cancelled.', 'info');
+            } catch (err) {
+              notify(err instanceof Error ? err.message : 'Cancel failed.', 'error');
+            }
+          }}
+          onCancelAllOpenOrders={() => void handleCancelAllOpenOrders()}
+          onFlattenPosition={(sym, prod, fraction) =>
+            void handleFlattenPosition(sym, prod, fraction)
+          }
+          onExitAllPositions={(reason) => void handleExitAllPositions(reason)}
+          onExitProMode={() => {
+            setScalperProMode(false);
+            notify('Returned to Standard Scalper workspace.', 'info');
+          }}
+          onNotify={notify}
+        />
+      ) : (
+      <>
       {/* OptionX Top Navigation & Market Bar */}
       <TopTerminalBar
         user={user}
@@ -835,10 +1418,15 @@ export default function App() {
         activeWorkspaceId={activeWorkspace?.id ?? ''}
         visibleWidgets={visibleWidgets}
         brokerStatus={snapshot.brokerStatus}
+        liveFeedConnected={isLiveFeedConnected}
+        liveFeedProvider={snapshot.liveFeedProvider ?? null}
         safetyLimits={snapshot.safetyLimits}
         wsState={wsState}
+        lastLiveTickAt={lastLiveTickAt}
+        feedError={feedError}
         onChangeDeskMode={(next) => {
           setDeskMode(next);
+          if (next !== 'SCALPER') setScalperProMode(false);
           notify(
             next === 'SCALPER'
               ? 'Switched to Scalper - Option Buying workspace.'
@@ -864,6 +1452,18 @@ export default function App() {
         onOpenBrokerModal={() => setBrokerModalOpen(true)}
         onOpenSafetyModal={() => setSafetyModalOpen(true)}
         onOpenKillSwitch={() => setKillModalOpen(true)}
+        onOpenOrderPresets={() => setOrderPresetsOpen(true)}
+        onEnterScalperProMode={() => {
+          setDeskMode('SCALPER');
+          setScalperProMode(true);
+          notify('Switched to Pro 3-Chart Scalper Terminal mode.', 'info');
+        }}
+        scalperPresetsActive={
+          scalperPresets.slEnabled ||
+          scalperPresets.targetEnabled ||
+          scalperPresets.defaultLots > 1 ||
+          scalperPresets.productType !== 'MARGIN'
+        }
         onBackHome={() => setView('broker-select')}
         onSignOut={async () => {
           await api.logout().catch(() => {});
@@ -886,8 +1486,16 @@ export default function App() {
           spotSymbol={spotSymbol}
           ceSymbol={ceSymbol}
           peSymbol={peSymbol}
+          indexOptions={chartIndices}
+          expiries={availableExpiries}
+          selectedExpiry={selectedExpiry}
+          scalperPresets={scalperPresets}
+          brokerConnected={isLiveFeedConnected}
+          reloadTrigger={liveReloadKey}
           onSelectSymbol={handleSelectSymbol}
           onChangeIndex={handleChangeIndex}
+          onChangeExpiry={handleChangeExpiry}
+          onQuoteUpdate={mergeQuoteTick}
           onPlaceOrder={(params) => void submitOrReviewOrder(params)}
           onCancelOrder={async (id) => {
             try {
@@ -914,10 +1522,10 @@ export default function App() {
           onExitAllPositions={(reason) => void handleExitAllPositions(reason)}
           onReconcileLive={async () => {
             try {
-              const res = await api.reconcileFyers();
+              const res = await api.reconcileBroker(snapshot.brokerStatus.broker);
               setSnapshot(res.snapshot);
               notify(
-                `Reconciled live state (${res.reconciledOrders} orders, ${res.reconciledPositions} positions).`,
+                `Reconciled ${snapshot.brokerStatus.brokerName} live state (${res.reconciledOrders} orders, ${res.reconciledPositions} positions).`,
                 'success',
               );
             } catch (err) {
@@ -999,11 +1607,15 @@ export default function App() {
               <div className="min-h-0 min-w-[335px] flex-[1.45] rounded-md overflow-hidden border ox-border shadow-xs">
                 <PriceLadderPanel
                   mode={mode}
+                  symbol={selectedSymbol}
                   instrument={selectedInstrument}
                   quote={quotes[selectedSymbol]}
                   openOrders={snapshot.orders}
                   position={activePosition}
+                  brokerConnected={isLiveFeedConnected}
+                  reloadTrigger={liveReloadKey}
                   onSelectSymbol={handleSelectSymbol}
+                  onQuoteUpdate={mergeQuoteTick}
                   onPlaceLadderOrder={(params) =>
                     void submitOrReviewOrder({
                       ...params,
@@ -1039,8 +1651,14 @@ export default function App() {
                     onChangeTimeframe={setSpotTimeframe}
                     quote={quotes[spotSymbol]}
                     isIndexChart
+                    indexOptions={chartIndices}
+                    expiries={availableExpiries}
+                    selectedExpiry={selectedExpiry}
                     onChangeIndex={handleChangeIndex}
+                    onChangeExpiry={handleChangeExpiry}
                     onSelectSymbol={handleSelectSymbol}
+                    brokerConnected={isLiveFeedConnected}
+                    reloadTrigger={liveReloadKey}
                   />
                 </div>
                 <div className="flex-1 min-h-0 rounded-md overflow-hidden border ox-border shadow-xs">
@@ -1056,6 +1674,8 @@ export default function App() {
                     activeBrackets={snapshot.brackets}
                     onChangeIndex={handleChangeIndex}
                     onSelectSymbol={handleSelectSymbol}
+                    brokerConnected={isLiveFeedConnected}
+                    reloadTrigger={liveReloadKey}
                   />
                 </div>
               </div>
@@ -1155,10 +1775,10 @@ export default function App() {
               }}
               onReconcileLive={async () => {
                 try {
-                  const res = await api.reconcileFyers();
+                  const res = await api.reconcileBroker(snapshot.brokerStatus.broker);
                   setSnapshot(res.snapshot);
                   notify(
-                    `Reconciled Fyers live state (${res.reconciledOrders} orders, ${res.reconciledPositions} positions).`,
+                    `Reconciled ${snapshot.brokerStatus.brokerName} live state (${res.reconciledOrders} orders, ${res.reconciledPositions} positions).`,
                     'success',
                   );
                 } catch (err) {
@@ -1172,13 +1792,59 @@ export default function App() {
         )}
       </main>
       )}
+      </>
+      )}
 
-      {/* Modals: Broker, Live Unlock, Live Review, Kill Switch, Safety/Paper Settings */}
+      {/* Modals: Order Presets, Broker, Live Unlock, Live Review, Kill Switch, Safety/Paper Settings */}
+      <OrderPresetsModal
+        open={orderPresetsOpen}
+        presets={scalperPresets}
+        onClose={() => setOrderPresetsOpen(false)}
+        onSave={(next) => {
+          setScalperPresets(next);
+          try {
+            window.localStorage.setItem('strikex_scalper_order_presets_v1', JSON.stringify(next));
+          } catch {
+            // ignore storage errors
+          }
+          const parts: string[] = [
+            next.productType === 'INTRADAY' ? 'MIS' : 'NRML',
+            `${next.defaultLots} lot${next.defaultLots > 1 ? 's' : ''}`,
+          ];
+          const suffix = next.slTargetUnit === 'PERCENTAGE' ? '%' : ' pts';
+          if (next.slEnabled && next.slValue) {
+            parts.push(
+              `SL ${next.slValue}${suffix}${
+                next.trailingSlEnabled && next.trailingSlValue
+                  ? ` (Trail ${next.trailingSlValue}${suffix})`
+                  : ''
+              }`,
+            );
+          }
+          if (next.targetEnabled && next.targetValue) {
+            parts.push(`Target ${next.targetValue}${suffix}`);
+          }
+          notify(`Scalper Order Presets saved: ${parts.join(' · ')}`, 'success');
+        }}
+      />
+
       <BrokerConnectionModal
         open={brokerModalOpen}
         brokerStatus={snapshot.brokerStatus}
         onClose={() => setBrokerModalOpen(false)}
-        onStatusUpdated={() => void loadSnapshot()}
+        onStatusUpdated={async () => {
+          try {
+            const updated = await api.getSnapshot(mode);
+            setSnapshot(updated);
+            if (updated.liveFeedConnected ?? updated.brokerStatus.connected) {
+              setFeedError(null);
+              setLiveReloadKey((n) => n + 1);
+              setBrokerModalOpen(false);
+            }
+          } catch {
+            await loadSnapshot();
+          }
+        }}
         onNotify={notify}
       />
 
@@ -1192,7 +1858,7 @@ export default function App() {
           setLiveUnlockOpen(false);
           setMode('LIVE');
           try {
-            const res = await api.reconcileFyers();
+            const res = await api.reconcileBroker(snapshot.brokerStatus.broker);
             setSnapshot(res.snapshot);
           } catch {
             await loadSnapshot('LIVE');

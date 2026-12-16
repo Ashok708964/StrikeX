@@ -6,8 +6,23 @@ import type {
 } from '../shared/types.ts';
 import { decryptSecret, encryptSecret, maskCredential, sha256Hex } from './crypto.ts';
 import { appendAuditLog, db } from './db.ts';
-import { getBrokerRedirectUri } from './oauthHelpers.ts';
+import {
+  extractAuthCodeInput,
+  getAppUrl,
+  getBrokerCredentialModes,
+  getBrokerEnvChecks,
+  getBrokerRedirectUri,
+  getBrokerRedirectUriSource,
+  getExpectedOrigin,
+  getUpstoxNotifierUrl,
+} from './oauthHelpers.ts';
 import { getInstrument } from './symbolMaster.ts';
+import {
+  clearEnvTokenRejection,
+  computeNextUpstoxTokenExpiry,
+  isEnvTokenRejected,
+  markBrokerSessionExpired,
+} from './tokenState.ts';
 import {
   registerUpstoxInstrumentKey,
   resolveSymbolFromUpstoxKey,
@@ -52,7 +67,12 @@ export const BROKER_METADATA: Record<BrokerId, BrokerMetadata> = {
     slug: 'upstox',
     apiLabel: 'Upstox API v2',
     authFlow: 'OAUTH_DAILY',
-    requiredEnvVars: ['UPSTOX_API_KEY', 'UPSTOX_API_SECRET', 'UPSTOX_ACCESS_TOKEN (optional)'],
+    requiredEnvVars: [
+      'UPSTOX_API_KEY',
+      'UPSTOX_API_SECRET',
+      'UPSTOX_ACCESS_TOKEN (optional)',
+      'UPSTOX_REDIRECT_URI (optional)',
+    ],
     rateLimitPerSec: 25,
     rateLimitPerMin: 250,
   },
@@ -77,7 +97,12 @@ export const BROKER_METADATA: Record<BrokerId, BrokerMetadata> = {
     slug: 'fyers',
     apiLabel: 'Fyers API v3',
     authFlow: 'OAUTH_DAILY',
-    requiredEnvVars: ['FYERS_APP_ID', 'FYERS_SECRET_ID', 'FYERS_ACCESS_TOKEN (optional)'],
+    requiredEnvVars: [
+      'FYERS_APP_ID',
+      'FYERS_SECRET_ID',
+      'FYERS_ACCESS_TOKEN (optional)',
+      'FYERS_REDIRECT_URI (optional)',
+    ],
     rateLimitPerSec: 10,
     rateLimitPerMin: 200,
   },
@@ -207,7 +232,7 @@ function getSessionRow(userId: string, broker: BrokerId): StoredSessionRow | und
 }
 
 export function computeNextIstResetExpiry(): number {
-  // Indian brokers invalidate daily sessions at 06:00 IST (00:30 UTC)
+  // Most Indian brokers (Fyers, Zerodha, Dhan, 5Paisa, AngelOne) reset at 06:00 IST (00:30 UTC)
   const now = new Date();
   const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 30, 0, 0));
   if (next.getTime() <= now.getTime()) {
@@ -228,7 +253,10 @@ export function saveBrokerSessionToken(params: {
   const now = Date.now();
   const encAccess = encryptSecret(params.accessToken);
   const encRefresh = params.refreshToken ? encryptSecret(params.refreshToken) : null;
-  const expiresAt = params.expiresAt ?? computeNextIstResetExpiry();
+  const defaultExpiry =
+    params.broker === 'UPSTOX' ? computeNextUpstoxTokenExpiry() : computeNextIstResetExpiry();
+  const expiresAt = params.expiresAt ?? defaultExpiry;
+  clearEnvTokenRejection(params.userId, params.broker);
 
   db.prepare(
     `INSERT INTO broker_sessions (
@@ -272,7 +300,27 @@ export function clearBrokerSessionToken(userId: string, broker: BrokerId): void 
 // Backend Environment Credential Readers (Strictly Server-Side)
 // ---------------------------------------------------------------------------
 function envStr(name: string): string {
-  return (process.env[name] ?? '').trim();
+  const trimmed = (process.env[name] ?? '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function getUpstoxEnv(): { apiKey: string; apiSecret: string; directToken: string } {
+  return {
+    apiKey: envStr('UPSTOX_API_KEY') || envStr('UPSTOX_CLIENT_ID'),
+    apiSecret:
+      envStr('UPSTOX_API_SECRET') ||
+      envStr('UPSTOX_CLIENT_SECRET') ||
+      envStr('UPSTOX_SECRET_KEY') ||
+      envStr('UPSTOX_SECRET'),
+    directToken: envStr('UPSTOX_ACCESS_TOKEN'),
+  };
 }
 
 export interface EnvBrokerConfig {
@@ -306,9 +354,7 @@ export function inspectBrokerEnv(broker: BrokerId): EnvBrokerConfig {
       };
     }
     case 'UPSTOX': {
-      const apiKey = envStr('UPSTOX_API_KEY');
-      const apiSecret = envStr('UPSTOX_API_SECRET');
-      const token = envStr('UPSTOX_ACCESS_TOKEN');
+      const { apiKey, apiSecret, directToken: token } = getUpstoxEnv();
       return {
         configured: Boolean((apiKey && apiSecret) || token),
         primaryKeyMasked: apiKey ? maskCredential(apiKey) : token ? maskCredential(token) : null,
@@ -347,7 +393,7 @@ export function inspectBrokerEnv(broker: BrokerId): EnvBrokerConfig {
       const secretId = envStr('FYERS_SECRET_ID');
       const token = envStr('FYERS_ACCESS_TOKEN');
       return {
-        configured: Boolean(appId && secretId),
+        configured: Boolean(appId && (secretId || token)),
         primaryKeyMasked: appId ? maskCredential(appId) : null,
         directAccessToken: token || null,
         clientId: envStr('FYERS_CLIENT_ID') || null,
@@ -363,15 +409,26 @@ function getEffectiveAccessToken(userId: string, broker: BrokerId): {
 } {
   const row = getSessionRow(userId, broker);
   const storedToken = decryptSecret(row?.access_token_enc);
-  const storedExpired = Boolean(row?.token_expires_at && row.token_expires_at <= Date.now());
+  const storedExpired = Boolean(
+    row?.health_status === 'TOKEN_EXPIRED' ||
+      (row?.token_expires_at && row.token_expires_at <= Date.now()),
+  );
   if (storedToken && !storedExpired) {
     return { token: storedToken, expired: false, row };
   }
   const envCfg = inspectBrokerEnv(broker);
-  if (envCfg.directAccessToken) {
+  if (envCfg.directAccessToken && !isEnvTokenRejected(userId, broker, envCfg.directAccessToken)) {
     return { token: envCfg.directAccessToken, expired: false, row };
   }
-  return { token: null, expired: Boolean(storedToken && storedExpired), row };
+  return {
+    token: null,
+    expired: Boolean(
+      (storedToken && storedExpired) ||
+        row?.health_status === 'TOKEN_EXPIRED' ||
+        (envCfg.directAccessToken && isEnvTokenRejected(userId, broker, envCfg.directAccessToken)),
+    ),
+    row,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -469,19 +526,48 @@ async function brokerHttpFetch<T>(
       };
     }
 
-    if (resp.status === 401 || resp.status === 403) {
-      db.prepare(
-        `UPDATE broker_sessions SET health_status = 'TOKEN_EXPIRED', updated_at = ? WHERE user_id = ? AND broker = ?`,
-      ).run(Date.now(), userId, broker);
-      const msg =
-        String(parsed['message'] || parsed['errorMessage'] || parsed['errors'] || '') ||
-        `${BROKER_METADATA[broker].name} token expired or unauthorized.`;
-      return { ok: false, error: msg, status: resp.status };
+    const extractParsedError = (): string => {
+      if (Array.isArray(parsed['errors']) && parsed['errors'].length > 0) {
+        const first = parsed['errors'][0] as Record<string, unknown> | string;
+        if (typeof first === 'string' && first.trim()) return first.trim();
+        if (first && typeof first === 'object') {
+          const msgPart = typeof first['message'] === 'string' ? first['message'].trim() : '';
+          const codePart = typeof first['errorCode'] === 'string' ? first['errorCode'].trim() : '';
+          if (msgPart) return codePart ? `${msgPart} (${codePart})` : msgPart;
+        }
+      }
+      for (const key of ['message', 'errorMessage', 'error_description', 'error']) {
+        const val = parsed[key];
+        if (typeof val === 'string' && val.trim()) return val.trim();
+      }
+      return '';
+    };
+
+    const failedTokenHeader =
+      options.headers?.['Authorization']?.replace(/^(?:Bearer|token)\s+/i, '').trim() ||
+      options.headers?.['access-token']?.trim() ||
+      undefined;
+
+    const msg = extractParsedError();
+    const isAuthFailure =
+      resp.status === 401 ||
+      resp.status === 403 ||
+      /invalid token/i.test(msg);
+
+    if (isAuthFailure) {
+      markBrokerSessionExpired(userId, broker, failedTokenHeader);
+      return {
+        ok: false,
+        error:
+          msg ||
+          `${BROKER_METADATA[broker].name} token expired or unauthorized (HTTP ${resp.status}).`,
+        status: resp.status === 403 ? 403 : 401,
+      };
     }
 
     if (!resp.ok || parsed['status'] === 'error' || parsed['status'] === false) {
       const msg =
-        String(parsed['message'] || parsed['errorMessage'] || parsed['error'] || '') ||
+        extractParsedError() ||
         `${BROKER_METADATA[broker].name} API error (HTTP ${resp.status}).`;
       return {
         ok: false,
@@ -512,6 +598,7 @@ function stripExchangePrefix(symbol: string): string {
 }
 
 function mapZerodhaExchange(order: OrderRecord): string {
+  if (order.exchange === 'MCX') return 'MCX';
   if (order.exchange === 'BSE') return order.segment === 'FO' ? 'BFO' : 'BSE';
   return order.segment === 'FO' ? 'NFO' : 'NSE';
 }
@@ -536,6 +623,7 @@ function mapZerodhaOrderType(orderType: OrderRecord['orderType']): string {
 }
 
 function mapDhanSegment(order: OrderRecord): string {
+  if (order.exchange === 'MCX') return 'MCX_COMM';
   if (order.exchange === 'BSE') return order.segment === 'FO' ? 'BSE_FNO' : 'BSE_EQ';
   return order.segment === 'FO' ? 'NSE_FNO' : 'NSE_EQ';
 }
@@ -577,6 +665,7 @@ function mapUpstoxOrderType(orderType: OrderRecord['orderType']): string {
 }
 
 function mapAngelExchange(order: OrderRecord): string {
+  if (order.exchange === 'MCX') return 'MCX';
   if (order.exchange === 'BSE') return order.segment === 'FO' ? 'BFO' : 'BSE';
   return order.segment === 'FO' ? 'NFO' : 'NSE';
 }
@@ -613,6 +702,21 @@ function mapNormalizedStatus(raw: string): OrderRecord['status'] {
 // ---------------------------------------------------------------------------
 // Generic Broker Status Builder (for Dhan, Zerodha, Upstox, AngelOne, 5Paisa)
 // ---------------------------------------------------------------------------
+export function hasPendingUpstoxTokenRequest(userId: string): boolean {
+  const now = Date.now();
+  const row = db
+    .prepare(
+      `SELECT id, authorization_expiry, created_at
+       FROM upstox_token_requests
+       WHERE user_id = ? AND status = 'PENDING'
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+    .get(userId) as { id: string; authorization_expiry: number | null; created_at: number } | undefined;
+  if (!row) return false;
+  if (row.authorization_expiry && row.authorization_expiry <= now) return false;
+  return now - row.created_at < 30 * 60 * 1000;
+}
+
 export function getNonFyersBrokerStatus(userId: string, broker: Exclude<BrokerId, 'FYERS'>): BrokerStatus {
   const meta = BROKER_METADATA[broker];
   const envCfg = inspectBrokerEnv(broker);
@@ -621,8 +725,9 @@ export function getNonFyersBrokerStatus(userId: string, broker: Exclude<BrokerId
 
   const connected = Boolean(token) && !expired;
   let healthStatus: BrokerStatus['healthStatus'] = 'DISCONNECTED';
-  if (expired) healthStatus = 'TOKEN_EXPIRED';
-  else if (connected) {
+  if (expired || (!connected && row?.health_status === 'TOKEN_EXPIRED')) {
+    healthStatus = 'TOKEN_EXPIRED';
+  } else if (connected) {
     healthStatus =
       (row?.health_status as BrokerStatus['healthStatus']) === 'DEGRADED' ? 'DEGRADED' : 'HEALTHY';
   }
@@ -638,7 +743,7 @@ export function getNonFyersBrokerStatus(userId: string, broker: Exclude<BrokerId
     healthStatus,
     clientId: row?.client_id ?? envCfg.clientId,
     clientName: row?.client_name ?? null,
-    tokenExpiresAt: row?.token_expires_at ?? null,
+    tokenExpiresAt: connected ? (row?.token_expires_at ?? null) : null,
     staticIpNote: '',
     lastReconciledAt: row?.last_reconciled_at ?? null,
     lastHealthCheckAt: row?.last_health_check_at ?? null,
@@ -646,7 +751,13 @@ export function getNonFyersBrokerStatus(userId: string, broker: Exclude<BrokerId
     rateLimitRemainingMin: headroom.minRemaining,
     liveFunds: connected ? (cachedBrokerFunds.get(`${userId}:${broker}`) ?? null) : null,
     redirectUri: getBrokerRedirectUri(meta.slug),
+    redirectUriSource: getBrokerRedirectUriSource(meta.slug),
+    notifierUrl: broker === 'UPSTOX' ? getUpstoxNotifierUrl() : undefined,
+    tokenRequestPending: broker === 'UPSTOX' ? hasPendingUpstoxTokenRequest(userId) : undefined,
+    autoTokenSupported: broker === 'UPSTOX' || broker === 'ANGELONE',
     requiredEnvVars: meta.requiredEnvVars,
+    envVarChecks: getBrokerEnvChecks(broker),
+    credentialModes: getBrokerCredentialModes(broker),
   };
 }
 
@@ -656,7 +767,7 @@ export function getNonFyersBrokerStatus(userId: string, broker: Exclude<BrokerId
 export function buildNonFyersAuthorizeUrl(
   broker: Exclude<BrokerId, 'FYERS'>,
   state: string,
-): { url: string } | { error: string } {
+): { url: string; redirectUri: string; clientIdMasked?: string } | { error: string } {
   const meta = BROKER_METADATA[broker];
   const redirectUri = getBrokerRedirectUri(meta.slug);
 
@@ -666,11 +777,15 @@ export function buildNonFyersAuthorizeUrl(
       return { error: 'Set ZERODHA_API_KEY and ZERODHA_API_SECRET in your backend environment first.' };
     }
     const params = new URLSearchParams({ v: '3', api_key: apiKey, redirect_params: `state=${state}` });
-    return { url: `https://kite.zerodha.com/connect/login?${params.toString()}` };
+    return {
+      url: `https://kite.zerodha.com/connect/login?${params.toString()}`,
+      redirectUri,
+      clientIdMasked: maskCredential(apiKey) ?? undefined,
+    };
   }
 
   if (broker === 'UPSTOX') {
-    const apiKey = envStr('UPSTOX_API_KEY');
+    const { apiKey } = getUpstoxEnv();
     if (!apiKey) {
       return { error: 'Set UPSTOX_API_KEY and UPSTOX_API_SECRET in your backend environment first.' };
     }
@@ -680,7 +795,11 @@ export function buildNonFyersAuthorizeUrl(
       redirect_uri: redirectUri,
       state,
     });
-    return { url: `https://api.upstox.com/v2/login/authorization/dialog?${params.toString()}` };
+    return {
+      url: `https://api.upstox.com/v2/login/authorization/dialog?${params.toString()}`,
+      redirectUri,
+      clientIdMasked: maskCredential(apiKey) ?? undefined,
+    };
   }
 
   if (broker === 'FIVEPAISA') {
@@ -693,7 +812,11 @@ export function buildNonFyersAuthorizeUrl(
       ResponseURL: redirectUri,
       State: state,
     });
-    return { url: `https://dev-openapi.5paisa.com/WebVendorLogin/VLogin/Index?${params.toString()}` };
+    return {
+      url: `https://dev-openapi.5paisa.com/WebVendorLogin/VLogin/Index?${params.toString()}`,
+      redirectUri,
+      clientIdMasked: maskCredential(userKey) ?? undefined,
+    };
   }
 
   if (broker === 'DHAN') {
@@ -818,21 +941,37 @@ export async function authenticateNonFyersBroker(params: {
 
   // 3. UPSTOX: Either direct UPSTOX_ACCESS_TOKEN or OAuth2 code exchange via /v2/login/authorization/token
   if (broker === 'UPSTOX') {
-    const apiKey = envStr('UPSTOX_API_KEY');
-    const apiSecret = envStr('UPSTOX_API_SECRET');
-    const directToken = envStr('UPSTOX_ACCESS_TOKEN');
+    const { apiKey, apiSecret, directToken } = getUpstoxEnv();
+    const cleanedCode = params.code ? extractAuthCodeInput(params.code) : '';
 
     let finalToken = directToken;
-    if (params.code && apiKey && apiSecret) {
+    let extendedToken: string | null = null;
+    let exchangedClientId: string | null = null;
+    let exchangedClientName: string | null = null;
+    let exchangedViaOAuth = false;
+
+    if (cleanedCode) {
+      if (!apiKey || !apiSecret) {
+        return {
+          ok: false,
+          error: 'Set both UPSTOX_API_KEY and UPSTOX_API_SECRET in Settings > Secrets to exchange an Upstox auth code.',
+        };
+      }
+      const redirectUri = getBrokerRedirectUri('upstox');
       const form = new URLSearchParams({
-        code: params.code.trim(),
+        code: cleanedCode,
         client_id: apiKey,
         client_secret: apiSecret,
-        redirect_uri: getBrokerRedirectUri('upstox'),
+        redirect_uri: redirectUri,
         grant_type: 'authorization_code',
       }).toString();
 
-      const res = await brokerHttpFetch<{ access_token?: string; user_id?: string; user_name?: string }>(
+      const res = await brokerHttpFetch<{
+        access_token?: string;
+        extended_token?: string | null;
+        user_id?: string;
+        user_name?: string;
+      }>(
         userId,
         'UPSTOX',
         'https://api.upstox.com/v2/login/authorization/token',
@@ -847,28 +986,76 @@ export async function authenticateNonFyersBroker(params: {
         },
       );
       if (!res.ok || !res.data.access_token) {
-        return { ok: false, error: !res.ok ? res.error : 'Upstox did not return an access_token.' };
+        return {
+          ok: false,
+          error: !res.ok
+            ? `${res.error} (Make sure Upstox Redirect URL matches ${redirectUri})`
+            : 'Upstox did not return an access_token.',
+        };
       }
       finalToken = res.data.access_token;
-    } else if (!finalToken) {
-      return { ok: false, error: 'Place UPSTOX_API_KEY/UPSTOX_API_SECRET (or UPSTOX_ACCESS_TOKEN) in backend env.' };
+      extendedToken = res.data.extended_token ?? null;
+      exchangedClientId = res.data.user_id ?? null;
+      exchangedClientName = res.data.user_name ?? null;
+      exchangedViaOAuth = true;
+    } else {
+      if (!finalToken) {
+        return {
+          ok: false,
+          error: 'Place UPSTOX_API_KEY & UPSTOX_API_SECRET (or UPSTOX_ACCESS_TOKEN) in Settings > Secrets, then click Auto-Generate Token or Login via Upstox OAuth.',
+        };
+      }
+      // Verify direct UPSTOX_ACCESS_TOKEN live before saving so expired daily env tokens never falsely show CONNECTED
+      const probe = await brokerHttpFetch<{ data?: { user_id?: string; user_name?: string } }>(
+        userId,
+        'UPSTOX',
+        'https://api.upstox.com/v2/user/profile',
+        {
+          headers: {
+            Accept: 'application/json',
+            'Api-Version': '2.0',
+            Authorization: `Bearer ${finalToken}`,
+          },
+        },
+      );
+      if (!probe.ok) {
+        markBrokerSessionExpired(userId, 'UPSTOX', finalToken);
+        return {
+          ok: false,
+          error: `${probe.error} Upstox daily tokens expire at 03:30 IST — click Auto-Generate Token or Login via Upstox OAuth to generate a fresh token automatically.`,
+        };
+      }
+      exchangedClientId = probe.data.data?.user_id ?? null;
+      exchangedClientName = probe.data.data?.user_name ?? null;
     }
 
-    saveBrokerSessionToken({ userId, broker: 'UPSTOX', accessToken: finalToken });
+    saveBrokerSessionToken({
+      userId,
+      broker: 'UPSTOX',
+      accessToken: finalToken,
+      refreshToken: extendedToken,
+      clientId: exchangedClientId,
+      clientName: exchangedClientName,
+      expiresAt: computeNextUpstoxTokenExpiry(),
+    });
+
     const status = await checkNonFyersHealthAndFunds(userId, 'UPSTOX');
-    if (!status.connected) {
-      return { ok: false, error: 'Upstox token verification failed against profile endpoint.' };
+    if (!exchangedViaOAuth && (!status.connected || status.healthStatus === 'TOKEN_EXPIRED' || status.healthStatus === 'DEGRADED')) {
+      return {
+        ok: false,
+        error: 'Upstox access token verification failed against Upstox profile API. Click Auto-Generate Token or use Upstox OAuth login.',
+      };
     }
     appendAuditLog({
       userId,
       mode: 'LIVE',
       eventType: 'BROKER_AUTH_VERIFIED',
-      summary: `Upstox API v2 session verified (${status.clientId || 'Upstox'}).`,
+      summary: `Upstox API v2 session verified (${status.clientId || exchangedClientId || 'Upstox'}).`,
     });
     return {
       ok: true,
-      clientId: status.clientId || 'UPSTOX',
-      clientName: status.clientName || 'Upstox Trader',
+      clientId: status.clientId || exchangedClientId || 'UPSTOX',
+      clientName: status.clientName || exchangedClientName || 'Upstox Trader',
     };
   }
 
@@ -878,7 +1065,9 @@ export async function authenticateNonFyersBroker(params: {
     const clientCode = envStr('ANGELONE_CLIENT_CODE');
     const mpin = envStr('ANGELONE_MPIN');
     const totpSecret = envStr('ANGELONE_TOTP_SECRET');
-    const directJwt = envStr('ANGELONE_JWT_TOKEN');
+    const rawDirectJwt = envStr('ANGELONE_JWT_TOKEN');
+    const directJwt =
+      rawDirectJwt && !isEnvTokenRejected(userId, 'ANGELONE', rawDirectJwt) ? rawDirectJwt : '';
 
     if (!apiKey || !clientCode) {
       return {
@@ -890,7 +1079,7 @@ export async function authenticateNonFyersBroker(params: {
     let jwtToken = directJwt;
     let refreshToken: string | null = null;
 
-    if (!jwtToken) {
+    if (!jwtToken || params.totpOverride?.trim()) {
       const totp = params.totpOverride?.trim() || (totpSecret ? generateTotpCode(totpSecret) : '');
       if (!mpin || !totp) {
         return {
@@ -929,6 +1118,12 @@ export async function authenticateNonFyersBroker(params: {
       clientName: `AngelOne (${clientCode})`,
     });
     const status = await checkNonFyersHealthAndFunds(userId, 'ANGELONE');
+    if (!status.connected) {
+      return {
+        ok: false,
+        error: 'AngelOne session verification failed. Ensure ANGELONE_MPIN and ANGELONE_TOTP_SECRET are valid.',
+      };
+    }
     appendAuditLog({
       userId,
       mode: 'LIVE',
@@ -999,6 +1194,308 @@ export async function authenticateNonFyersBroker(params: {
 }
 
 // ---------------------------------------------------------------------------
+// Automated Token Generation Helpers (Upstox v3 Approval + AngelOne TOTP)
+// ---------------------------------------------------------------------------
+function parseFlexibleEpochMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const num = Number(raw.trim());
+    if (Number.isFinite(num) && num > 1_000_000_000) {
+      return num > 1e12 ? num : num * 1000;
+    }
+    const parsed = Date.parse(raw.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+export async function requestUpstoxAutomatedToken(userId: string): Promise<
+  | { ok: true; authorizationExpiry: number; notifierUrl: string }
+  | { ok: false; error: string }
+> {
+  const { apiKey, apiSecret } = getUpstoxEnv();
+  if (!apiKey || !apiSecret) {
+    return {
+      ok: false,
+      error: 'Set both UPSTOX_API_KEY and UPSTOX_API_SECRET in Settings > Secrets first.',
+    };
+  }
+
+  const appUrl = getAppUrl();
+  const notifierUrl = getUpstoxNotifierUrl();
+  if (/^https:\/\/ais-dev-/i.test(appUrl)) {
+    return {
+      ok: false,
+      error:
+        'Upstox App Approval relies on an incoming webhook, which AI Studio private preview URLs (ais-dev-*) block at the proxy. Click "Login via Upstox OAuth" instead (works in preview), or open your Published app URL after publishing to use App Approval.',
+    };
+  }
+
+  const res = await brokerHttpFetch<{
+    status?: string;
+    data?: { authorization_expiry?: string | number; notifier_url?: string };
+  }>(
+    userId,
+    'UPSTOX',
+    `https://api.upstox.com/v3/login/auth/token/request/${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: { client_secret: apiSecret },
+      timeoutMs: 10_000,
+    },
+  );
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: /notifier/i.test(res.error)
+        ? `${res.error} — Register this Notifier Webhook URL in account.upstox.com/developer/apps: ${notifierUrl}`
+        : res.error,
+    };
+  }
+
+  const configuredNotifier = res.data.data?.notifier_url?.trim();
+  if (!configuredNotifier) {
+    return {
+      ok: false,
+      error: `Upstox returned no Notifier URL for this app. Register ${notifierUrl} in account.upstox.com/developer/apps, or use "Login via Upstox OAuth".`,
+    };
+  }
+  try {
+    const expectedOrigin = getExpectedOrigin();
+    const configuredOrigin = new URL(configuredNotifier).origin;
+    if (configuredOrigin !== expectedOrigin) {
+      return {
+        ok: false,
+        error: `Upstox sent the approval webhook to ${configuredNotifier}, which does not match this server (${notifierUrl}). Update your Notifier URL in account.upstox.com/developer/apps or use "Login via Upstox OAuth".`,
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      error: `Upstox Notifier URL (${configuredNotifier}) is invalid. Update it to ${notifierUrl} in account.upstox.com/developer/apps.`,
+    };
+  }
+
+  const now = Date.now();
+  const authExpiry =
+    parseFlexibleEpochMs(res.data.data?.authorization_expiry) ?? now + 15 * 60 * 1000;
+
+  db.prepare(
+    `UPDATE upstox_token_requests SET status = 'SUPERSEDED', updated_at = ?
+     WHERE user_id = ? AND status = 'PENDING'`,
+  ).run(now, userId);
+
+  db.prepare(
+    `INSERT INTO upstox_token_requests (id, user_id, api_key, status, authorization_expiry, created_at, updated_at)
+     VALUES (?, ?, ?, 'PENDING', ?, ?, ?)`,
+  ).run(`utr-${crypto.randomUUID()}`, userId, apiKey, authExpiry, now, now);
+
+  appendAuditLog({
+    userId,
+    mode: 'SYSTEM',
+    eventType: 'UPSTOX_AUTO_TOKEN_REQUESTED',
+    summary: 'Sent Upstox v3 automated token approval request (approve via Upstox app / WhatsApp).',
+    details: { authorizationExpiry: authExpiry, notifierUrl: configuredNotifier || notifierUrl },
+  });
+
+  return {
+    ok: true,
+    authorizationExpiry: authExpiry,
+    notifierUrl: configuredNotifier || notifierUrl,
+  };
+}
+
+export async function handleUpstoxNotifierWebhook(payload: Record<string, unknown>): Promise<{
+  ok: boolean;
+  matchedUserIds: string[];
+  reason?: string;
+}> {
+  const nested =
+    payload['data'] && typeof payload['data'] === 'object' && !Array.isArray(payload['data'])
+      ? (payload['data'] as Record<string, unknown>)
+      : {};
+  const rawToken = payload['access_token'] ?? nested['access_token'];
+  const rawClientId = payload['client_id'] ?? nested['client_id'];
+  const rawUserId = payload['user_id'] ?? nested['user_id'];
+  const rawExpiresAt = payload['expires_at'] ?? nested['expires_at'];
+
+  const accessToken = typeof rawToken === 'string' ? rawToken.trim() : '';
+  const payloadClientId = typeof rawClientId === 'string' ? rawClientId.trim() : '';
+
+  if (!accessToken || accessToken.length < 10) {
+    return { ok: false, matchedUserIds: [], reason: 'Missing access_token in webhook payload' };
+  }
+
+  // Security verification: validate token against Upstox profile API before storing (only reject on explicit 401/403)
+  let verifiedUserId = typeof rawUserId === 'string' ? rawUserId.trim() : '';
+  let verifiedUserName = 'Upstox Trader';
+  let profileRejectedAuth = false;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const profRes = await fetch('https://api.upstox.com/v2/user/profile', {
+      headers: {
+        Accept: 'application/json',
+        'Api-Version': '2.0',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (profRes.status === 401 || profRes.status === 403) {
+      profileRejectedAuth = true;
+    } else if (profRes.ok) {
+      const profJson = (await profRes.json()) as {
+        status?: string;
+        data?: { user_id?: string; user_name?: string };
+      };
+      if (profJson.data?.user_id) verifiedUserId = profJson.data.user_id;
+      if (profJson.data?.user_name) verifiedUserName = profJson.data.user_name;
+    }
+  } catch {
+    // Allow matching pending request to still capture token on transient network timeout
+  }
+  if (profileRejectedAuth) {
+    return { ok: false, matchedUserIds: [], reason: 'Upstox rejected webhook token (401/403)' };
+  }
+
+  const now = Date.now();
+  const pendingRows = (
+    payloadClientId
+      ? db
+          .prepare(
+            `SELECT DISTINCT user_id FROM upstox_token_requests
+             WHERE status = 'PENDING' AND LOWER(TRIM(api_key)) = LOWER(?) AND created_at > ?`,
+          )
+          .all(payloadClientId, now - 60 * 60 * 1000)
+      : db
+          .prepare(
+            `SELECT DISTINCT user_id FROM upstox_token_requests
+             WHERE status = 'PENDING' AND created_at > ?`,
+          )
+          .all(now - 60 * 60 * 1000)
+  ) as Array<{ user_id: string }>;
+
+  const userIdSet = new Set<string>(pendingRows.map((r) => r.user_id));
+
+  // Fallback match if backend restarts mid-approval or a matching UPSTOX_API_KEY owner exists
+  const envApiKey = getUpstoxEnv().apiKey;
+  if (
+    userIdSet.size === 0 &&
+    (!payloadClientId || !envApiKey || payloadClientId.toLowerCase() === envApiKey.toLowerCase())
+  ) {
+    const anyRecentPending = db
+      .prepare(
+        `SELECT DISTINCT user_id FROM upstox_token_requests
+         WHERE status = 'PENDING' AND created_at > ?`,
+      )
+      .all(now - 60 * 60 * 1000) as Array<{ user_id: string }>;
+    for (const r of anyRecentPending) userIdSet.add(r.user_id);
+
+    const sessionMatches = db
+      .prepare(
+        `SELECT DISTINCT user_id FROM broker_sessions WHERE broker = 'UPSTOX' AND (? = '' OR client_id IS NULL OR client_id = ?)`,
+      )
+      .all(verifiedUserId, verifiedUserId) as Array<{ user_id: string }>;
+    for (const r of sessionMatches) userIdSet.add(r.user_id);
+
+    if (userIdSet.size === 0) {
+      const activeConnRows = db
+        .prepare(`SELECT user_id FROM broker_connections WHERE broker = 'UPSTOX'`)
+        .all() as Array<{ user_id: string }>;
+      for (const r of activeConnRows) userIdSet.add(r.user_id);
+    }
+  }
+
+  const parsedExpiresAt = parseFlexibleEpochMs(rawExpiresAt);
+  const expiresAt =
+    parsedExpiresAt && parsedExpiresAt > Date.now()
+      ? parsedExpiresAt
+      : computeNextUpstoxTokenExpiry();
+  const matchedUserIds = Array.from(userIdSet);
+
+  for (const uid of matchedUserIds) {
+    saveBrokerSessionToken({
+      userId: uid,
+      broker: 'UPSTOX',
+      accessToken,
+      clientId: verifiedUserId || null,
+      clientName: verifiedUserName,
+      expiresAt,
+    });
+    db.prepare(
+      `UPDATE upstox_token_requests SET status = 'APPROVED', updated_at = ?
+       WHERE user_id = ? AND status = 'PENDING'`,
+    ).run(now, uid);
+    db.prepare(
+      `INSERT INTO broker_connections (user_id, broker, static_ip_note, health_status, updated_at)
+       VALUES (?, 'UPSTOX', '', 'DISCONNECTED', ?)
+       ON CONFLICT(user_id) DO UPDATE SET broker = 'UPSTOX', updated_at = excluded.updated_at`,
+    ).run(uid, now);
+    await checkNonFyersHealthAndFunds(uid, 'UPSTOX').catch(() => {});
+    appendAuditLog({
+      userId: uid,
+      mode: 'LIVE',
+      eventType: 'UPSTOX_AUTO_TOKEN_RECEIVED',
+      summary: `Upstox automated token received via Notifier Webhook & verified (${verifiedUserId || 'Upstox'}).`,
+      details: { expiresAt },
+    });
+  }
+
+  return { ok: matchedUserIds.length > 0, matchedUserIds };
+}
+
+const angelRefreshInFlight = new Map<
+  string,
+  Promise<{ ok: true; clientId: string; clientName: string } | { ok: false; error: string }>
+>();
+const angelRefreshCooldownUntil = new Map<string, number>();
+
+export async function refreshAngelOneSession(
+  userId: string,
+  totpOverride?: string,
+  force = false,
+): Promise<{ ok: true; clientId: string; clientName: string } | { ok: false; error: string }> {
+  const existing = angelRefreshInFlight.get(userId);
+  if (existing) return existing;
+
+  if (!force && !totpOverride) {
+    const cooldown = angelRefreshCooldownUntil.get(userId) ?? 0;
+    if (cooldown > Date.now()) {
+      return { ok: false, error: 'AngelOne auto-renewal cooling down after recent failure.' };
+    }
+  }
+
+  const task = (async () => {
+    const res = await authenticateNonFyersBroker({
+      userId,
+      broker: 'ANGELONE',
+      totpOverride,
+    });
+    if (!res.ok) {
+      angelRefreshCooldownUntil.set(userId, Date.now() + 30_000);
+    } else {
+      angelRefreshCooldownUntil.delete(userId);
+    }
+    return res;
+  })();
+
+  angelRefreshInFlight.set(userId, task);
+  try {
+    return await task;
+  } finally {
+    angelRefreshInFlight.delete(userId);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Health & Live Funds Check (All 5 Non-Fyers Brokers)
 // ---------------------------------------------------------------------------
 export async function checkNonFyersHealthAndFunds(
@@ -1007,9 +1504,18 @@ export async function checkNonFyersHealthAndFunds(
 ): Promise<BrokerStatus> {
   const now = Date.now();
   const { token } = getEffectiveAccessToken(userId, broker);
-  if (!token) return getNonFyersBrokerStatus(userId, broker);
+  if (!token) {
+    if (broker === 'ANGELONE' && envStr('ANGELONE_MPIN') && envStr('ANGELONE_TOTP_SECRET')) {
+      const autoRes = await refreshAngelOneSession(userId).catch(() => ({ ok: false as const }));
+      if (autoRes.ok) {
+        return getNonFyersBrokerStatus(userId, broker);
+      }
+    }
+    return getNonFyersBrokerStatus(userId, broker);
+  }
 
   let healthy = false;
+  let authFailed = false;
   let clientId: string | null = null;
   let clientName: string | null = null;
 
@@ -1033,6 +1539,8 @@ export async function checkNonFyersHealthAndFunds(
         totalBalance: avail + utilized,
         realizedPnl: 0,
       });
+    } else if (res.status === 401 || res.status === 403) {
+      authFailed = true;
     }
   } else if (broker === 'ZERODHA') {
     const apiKey = envStr('ZERODHA_API_KEY');
@@ -1066,6 +1574,8 @@ export async function checkNonFyersHealthAndFunds(
           realizedPnl: 0,
         });
       }
+    } else if (prof.status === 401 || prof.status === 403 || (!margins.ok && (margins.status === 401 || margins.status === 403))) {
+      authFailed = true;
     }
   } else if (broker === 'UPSTOX') {
     const authHeaders = { Accept: 'application/json', 'Api-Version': '2.0', Authorization: `Bearer ${token}` };
@@ -1098,6 +1608,8 @@ export async function checkNonFyersHealthAndFunds(
           realizedPnl: 0,
         });
       }
+    } else if (prof.status === 401 || prof.status === 403 || (!funds.ok && (funds.status === 401 || funds.status === 403))) {
+      authFailed = true;
     }
   } else if (broker === 'ANGELONE') {
     const apiKey = envStr('ANGELONE_API_KEY');
@@ -1128,6 +1640,8 @@ export async function checkNonFyersHealthAndFunds(
         totalBalance: avail + utilized,
         realizedPnl: 0,
       });
+    } else if (rms.status === 401 || rms.status === 403) {
+      authFailed = true;
     }
   } else if (broker === 'FIVEPAISA') {
     const userKey = envStr('FIVEPAISA_USER_KEY');
@@ -1157,8 +1671,27 @@ export async function checkNonFyersHealthAndFunds(
           realizedPnl: 0,
         });
       }
+    } else if (res.status === 401 || res.status === 403) {
+      authFailed = true;
     }
   }
+
+  if (authFailed) {
+    markBrokerSessionExpired(userId, broker, token);
+    if (broker === 'ANGELONE' && envStr('ANGELONE_MPIN') && envStr('ANGELONE_TOTP_SECRET')) {
+      const autoRes = await refreshAngelOneSession(userId).catch(() => ({ ok: false as const }));
+      if (autoRes.ok) {
+        return getNonFyersBrokerStatus(userId, broker);
+      }
+    }
+  }
+
+  const existingRow = getSessionRow(userId, broker);
+  const nextHealthStatus = healthy
+    ? 'HEALTHY'
+    : authFailed || existingRow?.health_status === 'TOKEN_EXPIRED'
+      ? 'TOKEN_EXPIRED'
+      : 'DEGRADED';
 
   db.prepare(
     `INSERT INTO broker_sessions (user_id, broker, client_id, client_name, health_status, last_health_check_at, updated_at)
@@ -1169,7 +1702,7 @@ export async function checkNonFyersHealthAndFunds(
        health_status = excluded.health_status,
        last_health_check_at = excluded.last_health_check_at,
        updated_at = excluded.updated_at`,
-  ).run(userId, broker, clientId, clientName, healthy ? 'HEALTHY' : 'DEGRADED', now, now);
+  ).run(userId, broker, clientId, clientName, nextHealthStatus, now, now);
 
   return getNonFyersBrokerStatus(userId, broker);
 }

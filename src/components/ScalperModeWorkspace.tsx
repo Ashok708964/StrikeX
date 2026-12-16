@@ -9,7 +9,6 @@ import {
   Maximize2,
   Minimize2,
   Pencil,
-  Plus,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -36,10 +35,12 @@ import {
   formatSignedInr,
   formatTimeIst,
 } from '../lib/format.ts';
-import { ChartPanel } from './ChartPanel.tsx';
+import { ChartPanel, type ChartIndexOption } from './ChartPanel.tsx';
 import { OptionAnalyticsPanel } from './OptionAnalyticsPanel.tsx';
+import type { ScalperOrderPresets } from './OrderPresetsModal.tsx';
 import { PriceLadderPanel } from './PriceLadderPanel.tsx';
 import { ScalperOptionChainPanel } from './ScalperOptionChainPanel.tsx';
+import { ScalperQuickTradeBar } from './ScalperQuickTradeBar.tsx';
 
 type SectionFilter = 'ALL' | 'OPEN_ORDERS' | 'EXECUTED_ORDERS' | 'POSITIONS' | 'LOGS';
 type PositionSubTab =
@@ -64,8 +65,16 @@ interface ScalperModeWorkspaceProps {
   spotSymbol: string;
   ceSymbol: string;
   peSymbol: string;
+  indexOptions?: ChartIndexOption[];
+  expiries?: string[];
+  selectedExpiry?: string;
+  scalperPresets?: ScalperOrderPresets;
+  brokerConnected?: boolean;
+  reloadTrigger?: number;
   onSelectSymbol: (symbol: string) => void;
   onChangeIndex: (underlying: string, indexSymbol: string) => void;
+  onChangeExpiry?: (expiry: string) => void;
+  onQuoteUpdate?: (tick: QuoteTick) => void;
   onPlaceOrder: (params: {
     symbol: string;
     side: OrderSide;
@@ -111,8 +120,16 @@ export function ScalperModeWorkspace({
   spotSymbol,
   ceSymbol,
   peSymbol,
+  indexOptions,
+  expiries,
+  selectedExpiry,
+  scalperPresets,
+  brokerConnected = false,
+  reloadTrigger = 0,
   onSelectSymbol,
   onChangeIndex,
+  onChangeExpiry,
+  onQuoteUpdate,
   onPlaceOrder,
   onCancelOrder,
   onCancelOrdersBySide,
@@ -326,8 +343,19 @@ export function ScalperModeWorkspace({
   const isCeActive = selectedSymbol === ceSymbol;
   const isPeActive = selectedSymbol === peSymbol;
 
+  const handleLoadInLadder = (sym: string) => {
+    if (!sym) return;
+    onSelectSymbol(sym);
+    if (!sym.endsWith('-INDEX')) {
+      void api
+        .getDepth(sym)
+        .then((res) => onQuoteUpdate?.(res.quote))
+        .catch(() => {});
+    }
+  };
+
   const formatTabContract = (sym: string) =>
-    sym.replace(/^(NSE|NFO|BSE|BFO):/, '').replace(/-EQ$/, '');
+    sym.replace(/^(NSE|NFO|BSE|BFO|MCX):/, '').replace(/-EQ$/, '');
 
   const isVixChart = spotSymbol.toUpperCase().includes('INDIAVIX');
   const activeUnderlying = useMemo(() => {
@@ -337,6 +365,8 @@ export function ScalperModeWorkspace({
     if (s.includes('MIDCPNIFTY')) return 'MIDCPNIFTY';
     if (s.includes('SENSEX')) return 'SENSEX';
     if (s.includes('BANKEX')) return 'BANKEX';
+    if (s.includes('CRUDEOIL')) return 'CRUDEOIL';
+    if (s.includes('NATURALGAS')) return 'NATURALGAS';
     if (s.includes('NIFTY')) return 'NIFTY';
     if (spotInstrument?.underlying && spotInstrument.underlying !== 'INDIAVIX') {
       return spotInstrument.underlying;
@@ -349,7 +379,7 @@ export function ScalperModeWorkspace({
       {/* UPPER 5-COLUMN SCALPER WORKSPACE: 1 Full Depth | 2 Index Chart | 3 CE+PE Charts | 4 Option Analytics | 5 Option Chain */}
       <div className="p-1.5 overflow-x-auto">
         <div
-          className={`h-[calc(100vh-82px)] min-h-[600px] grid gap-1.5 ${
+          className={`h-[calc(100vh-208px)] min-h-[470px] grid gap-1.5 ${
             maximizedPanel
               ? 'grid-cols-1'
               : 'min-w-[1400px] grid-cols-[minmax(280px,1.1fr)_minmax(275px,1.1fr)_minmax(265px,1.05fr)_minmax(255px,0.95fr)_minmax(290px,1.15fr)]'
@@ -373,15 +403,35 @@ export function ScalperModeWorkspace({
                     <X className="w-3 h-3 text-slate-400 shrink-0" />
                   </div>
                 </div>
-                <div className="flex items-center gap-0.5 shrink-0 text-slate-500 dark:text-slate-400">
-                  <button
-                    type="button"
-                    onClick={() => onSelectSymbol(isCeActive ? peSymbol : ceSymbol)}
-                    title={isCeActive ? 'Switch Full Depth to Put (PE)' : 'Switch Full Depth to Call (CE)'}
-                    className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
+                <div className="flex items-center gap-1 shrink-0 text-slate-500 dark:text-slate-400">
+                  {ceSymbol && !ceSymbol.endsWith('-INDEX') && peSymbol && !peSymbol.endsWith('-INDEX') && (
+                    <div className="inline-flex items-center rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5 text-[10px] font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => onSelectSymbol(ceSymbol)}
+                        title={`Load Call (${formatTabContract(ceSymbol)}) in Full Depth`}
+                        className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+                          isCeActive
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        CE
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSelectSymbol(peSymbol)}
+                        title={`Load Put (${formatTabContract(peSymbol)}) in Full Depth`}
+                        className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+                          isPeActive
+                            ? 'bg-rose-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        PE
+                      </button>
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={() => toggleMaximize('LADDER')}
@@ -411,11 +461,17 @@ export function ScalperModeWorkspace({
                   mode={mode}
                   variant="optionx-scalper"
                   defaultFullDepth
+                  defaultProduct={scalperPresets?.productType}
+                  defaultLots={scalperPresets?.defaultLots}
+                  brokerConnected={brokerConnected}
+                  reloadTrigger={reloadTrigger}
+                  symbol={selectedSymbol}
                   instrument={selectedInstrument}
                   quote={quotes[selectedSymbol]}
                   openOrders={snapshot.orders}
                   position={activePosition}
                   onSelectSymbol={onSelectSymbol}
+                  onQuoteUpdate={onQuoteUpdate}
                   onPlaceLadderOrder={(params) =>
                     onPlaceOrder({
                       ...params,
@@ -479,8 +535,14 @@ export function ScalperModeWorkspace({
                   quote={quotes[spotSymbol]}
                   isIndexChart
                   variant="tradingview"
+                  indexOptions={indexOptions}
+                  expiries={expiries}
+                  selectedExpiry={selectedExpiry}
                   onChangeIndex={onChangeIndex}
+                  onChangeExpiry={onChangeExpiry}
                   onSelectSymbol={onSelectSymbol}
+                  brokerConnected={brokerConnected}
+                  reloadTrigger={reloadTrigger}
                 />
               </div>
             </div>
@@ -492,38 +554,50 @@ export function ScalperModeWorkspace({
               {/* Top 50%: Call (CE) Chart */}
               {(!maximizedPanel || maximizedPanel === 'CE') && (
                 <div className="flex-1 min-h-0 flex flex-col rounded-[4px] overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-                  <div className="h-8 px-1.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2 shrink-0 select-none">
+                  <div className="h-8 px-1.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-1.5 shrink-0 select-none">
                     <div className="flex items-center gap-1 min-w-0">
                       <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       <button
                         type="button"
-                        onClick={() => onSelectSymbol(ceSymbol)}
-                        title="Click to load Call option in Price Ladder"
-                        className={`flex items-center gap-1.5 px-2 py-0.5 rounded border min-w-0 max-w-[185px] cursor-pointer transition-colors ${
+                        onClick={() => handleLoadInLadder(ceSymbol)}
+                        title={
                           isCeActive
-                            ? 'bg-[#EAEFFF] dark:bg-indigo-950/60 border-indigo-200 dark:border-indigo-700/70'
+                            ? 'Call option is active in Price Ladder — click to refresh'
+                            : 'Click to load Call option in Price Ladder'
+                        }
+                        className={`flex items-center gap-1 px-2 py-0.5 rounded border min-w-0 max-w-[165px] cursor-pointer transition-colors ${
+                          isCeActive
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/70'
                             : 'bg-[#F1F3F6] dark:bg-slate-800 border-slate-200/70 dark:border-slate-700/70 hover:bg-slate-200/70'
                         }`}
                       >
                         <Link2
                           className={`w-3 h-3 shrink-0 ${
-                            isCeActive ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500'
+                            isCeActive ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'
                           }`}
                         />
                         <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 truncate">
                           {formatTabContract(ceSymbol)}
                         </span>
-                        <X className="w-3 h-3 text-slate-400 shrink-0" />
                       </button>
                     </div>
-                    <div className="flex items-center gap-0.5 shrink-0 text-slate-500 dark:text-slate-400">
+                    <div className="flex items-center gap-1 shrink-0 text-slate-500 dark:text-slate-400">
                       <button
                         type="button"
-                        onClick={() => onSelectSymbol(ceSymbol)}
-                        title="Load Call Option in Price Ladder"
-                        className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-800 cursor-pointer"
+                        onClick={() => handleLoadInLadder(ceSymbol)}
+                        title={
+                          isCeActive
+                            ? 'Call option is active in Price Ladder — click to refresh'
+                            : 'Click to load Call option in Price Ladder'
+                        }
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                          isCeActive
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-700/70 dark:bg-emerald-950/50 dark:text-emerald-300'
+                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-indigo-400 hover:text-indigo-600'
+                        }`}
                       >
-                        <Plus className="w-3.5 h-3.5" />
+                        <ArrowRightLeft className="w-2.5 h-2.5 shrink-0" />
+                        <span>{isCeActive ? 'In Ladder' : 'Ladder'}</span>
                       </button>
                       <button
                         type="button"
@@ -563,7 +637,13 @@ export function ScalperModeWorkspace({
                       variant="tradingview"
                       onChangeIndex={onChangeIndex}
                       onSelectSymbol={onSelectSymbol}
-                      onLoadInLadder={() => onSelectSymbol(ceSymbol)}
+                      brokerConnected={brokerConnected}
+                      reloadTrigger={reloadTrigger}
+                      onLoadInLadder={() => handleLoadInLadder(ceSymbol)}
+                      isInLadder={isCeActive}
+                      optionSide="CE"
+                      defaultProduct={scalperPresets?.productType}
+                      defaultLots={scalperPresets?.defaultLots}
                       onQuickChartOrder={({ side, qty, product }) =>
                         onPlaceOrder({
                           symbol: ceSymbol,
@@ -584,38 +664,50 @@ export function ScalperModeWorkspace({
               {/* Bottom 50%: Put (PE) Chart */}
               {(!maximizedPanel || maximizedPanel === 'PE') && (
                 <div className="flex-1 min-h-0 flex flex-col rounded-[4px] overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-                  <div className="h-8 px-1.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2 shrink-0 select-none">
+                  <div className="h-8 px-1.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-1.5 shrink-0 select-none">
                     <div className="flex items-center gap-1 min-w-0">
                       <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       <button
                         type="button"
-                        onClick={() => onSelectSymbol(peSymbol)}
-                        title="Click to load Put option in Price Ladder"
-                        className={`flex items-center gap-1.5 px-2 py-0.5 rounded border min-w-0 max-w-[185px] cursor-pointer transition-colors ${
+                        onClick={() => handleLoadInLadder(peSymbol)}
+                        title={
                           isPeActive
-                            ? 'bg-[#EAEFFF] dark:bg-indigo-950/60 border-indigo-200 dark:border-indigo-700/70'
+                            ? 'Put option is active in Price Ladder — click to refresh'
+                            : 'Click to load Put option in Price Ladder'
+                        }
+                        className={`flex items-center gap-1 px-2 py-0.5 rounded border min-w-0 max-w-[165px] cursor-pointer transition-colors ${
+                          isPeActive
+                            ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/70'
                             : 'bg-[#F1F3F6] dark:bg-slate-800 border-slate-200/70 dark:border-slate-700/70 hover:bg-slate-200/70'
                         }`}
                       >
                         <Link2
                           className={`w-3 h-3 shrink-0 ${
-                            isPeActive ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500'
+                            isPeActive ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500'
                           }`}
                         />
                         <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 truncate">
                           {formatTabContract(peSymbol)}
                         </span>
-                        <X className="w-3 h-3 text-slate-400 shrink-0" />
                       </button>
                     </div>
-                    <div className="flex items-center gap-0.5 shrink-0 text-slate-500 dark:text-slate-400">
+                    <div className="flex items-center gap-1 shrink-0 text-slate-500 dark:text-slate-400">
                       <button
                         type="button"
-                        onClick={() => onSelectSymbol(peSymbol)}
-                        title="Load Put Option in Price Ladder"
-                        className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-800 cursor-pointer"
+                        onClick={() => handleLoadInLadder(peSymbol)}
+                        title={
+                          isPeActive
+                            ? 'Put option is active in Price Ladder — click to refresh'
+                            : 'Click to load Put option in Price Ladder'
+                        }
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                          isPeActive
+                            ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-700/70 dark:bg-rose-950/50 dark:text-rose-300'
+                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-indigo-400 hover:text-indigo-600'
+                        }`}
                       >
-                        <Plus className="w-3.5 h-3.5" />
+                        <ArrowRightLeft className="w-2.5 h-2.5 shrink-0" />
+                        <span>{isPeActive ? 'In Ladder' : 'Ladder'}</span>
                       </button>
                       <button
                         type="button"
@@ -655,7 +747,13 @@ export function ScalperModeWorkspace({
                       variant="tradingview"
                       onChangeIndex={onChangeIndex}
                       onSelectSymbol={onSelectSymbol}
-                      onLoadInLadder={() => onSelectSymbol(peSymbol)}
+                      brokerConnected={brokerConnected}
+                      reloadTrigger={reloadTrigger}
+                      onLoadInLadder={() => handleLoadInLadder(peSymbol)}
+                      isInLadder={isPeActive}
+                      optionSide="PE"
+                      defaultProduct={scalperPresets?.productType}
+                      defaultLots={scalperPresets?.defaultLots}
                       onQuickChartOrder={({ side, qty, product }) =>
                         onPlaceOrder({
                           symbol: peSymbol,
@@ -717,11 +815,13 @@ export function ScalperModeWorkspace({
               <div className="flex-1 min-h-0">
                 <OptionAnalyticsPanel
                   underlying={activeUnderlying}
-                  expiry={selectedInstrument?.expiry}
+                  expiry={selectedExpiry || selectedInstrument?.expiry}
                   spotQuote={quotes[spotSymbol]}
                   ceSymbol={ceSymbol}
                   peSymbol={peSymbol}
                   quotes={quotes}
+                  brokerConnected={brokerConnected}
+                  reloadTrigger={reloadTrigger}
                   onSelectSymbol={onSelectSymbol}
                 />
               </div>
@@ -776,6 +876,12 @@ export function ScalperModeWorkspace({
                   selectedSymbol={selectedSymbol}
                   ceSymbol={ceSymbol}
                   peSymbol={peSymbol}
+                  selectedExpiry={selectedExpiry}
+                  brokerConnected={brokerConnected}
+                  reloadTrigger={reloadTrigger}
+                  onChangeExpiry={onChangeExpiry}
+                  defaultProduct={scalperPresets?.productType}
+                  defaultLots={scalperPresets?.defaultLots}
                   quotes={quotes}
                   onSelectSymbol={onSelectSymbol}
                   onQuickOrder={({ symbol, side, qty, product }) =>
@@ -796,6 +902,26 @@ export function ScalperModeWorkspace({
           )}
         </div>
       </div>
+
+      {/* QUICK CE / INDEX G&L / PE SCALPING EXECUTION BAR (Below Charts, Above Orders/Positions Tabs) */}
+      <ScalperQuickTradeBar
+        mode={mode}
+        underlying={activeUnderlying}
+        spotSymbol={spotSymbol}
+        ceSymbol={ceSymbol}
+        peSymbol={peSymbol}
+        selectedExpiry={selectedExpiry}
+        indexOptions={indexOptions}
+        ceInstrument={ceInstrument}
+        peInstrument={peInstrument}
+        quotes={quotes}
+        unrealizedPnl={unrealizedPnl}
+        scalperPresets={scalperPresets}
+        onSelectSymbol={onSelectSymbol}
+        onChangeIndex={onChangeIndex}
+        onPlaceOrder={onPlaceOrder}
+        onNotify={onNotify}
+      />
 
       {/* LOWER MULTI-SECTION ORDER & POSITION MANAGEMENT AREA (#table-order-components) */}
       <div id="table-order-components" className="px-2 pb-6 pt-1 space-y-3">

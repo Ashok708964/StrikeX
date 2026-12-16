@@ -43,11 +43,34 @@ export function BrokerConnectionModal({
   onNotify,
 }: BrokerModalProps) {
   const [manualAuthCode, setManualAuthCode] = useState('');
+  const [fyersPin, setFyersPin] = useState('');
+  const [selectedModeId, setSelectedModeId] = useState<string>('oauth');
   const [busy, setBusy] = useState(false);
+  const [autoTokenBusy, setAutoTokenBusy] = useState(false);
+  const [autoTokenWaiting, setAutoTokenWaiting] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [lastAuthUrl, setLastAuthUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const autoTokenPollRef = useRef<number | null>(null);
+
+  const onStatusUpdatedRef = useRef(onStatusUpdated);
+  onStatusUpdatedRef.current = onStatusUpdated;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const brokerNameRef = useRef(brokerStatus.brokerName);
+  brokerNameRef.current = brokerStatus.brokerName;
+  const redirectUriRef = useRef(brokerStatus.redirectUri);
+  redirectUriRef.current = brokerStatus.redirectUri;
+
+  useEffect(() => {
+    if (brokerStatus.credentialModes && brokerStatus.credentialModes.length > 0) {
+      setSelectedModeId(brokerStatus.credentialModes[0].id);
+    }
+    setFyersPin('');
+    setAutoTokenWaiting(Boolean(brokerStatus.tokenRequestPending && !brokerStatus.connected));
+  }, [brokerStatus.broker]);
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -56,11 +79,75 @@ export function BrokerConnectionModal({
     }
   };
 
+  const stopAutoTokenPolling = () => {
+    if (autoTokenPollRef.current !== null) {
+      window.clearInterval(autoTokenPollRef.current);
+      autoTokenPollRef.current = null;
+    }
+  };
+
+  const checkAutoTokenNow = async (
+    targetBroker: BrokerStatus['broker'],
+    targetName: string,
+  ): Promise<boolean> => {
+    try {
+      const list = await api.listBrokers();
+      const updated = list.brokers.find((b) => b.id === targetBroker);
+      if (updated?.connected) {
+        stopAutoTokenPolling();
+        setAutoTokenWaiting(false);
+        setError(null);
+        onStatusUpdatedRef.current();
+        onNotifyRef.current(`${targetName} automated token approved & connected.`, 'success');
+        return true;
+      }
+    } catch {
+      // retry on next interval
+    }
+    return false;
+  };
+
+  const startAutoTokenPolling = (targetBroker: BrokerStatus['broker'], targetName: string) => {
+    stopAutoTokenPolling();
+    setAutoTokenWaiting(true);
+    const startedAt = Date.now();
+    let inFlight = false;
+    autoTokenPollRef.current = window.setInterval(async () => {
+      if (Date.now() - startedAt > 90_000) {
+        stopAutoTokenPolling();
+        setAutoTokenWaiting(false);
+        setError(
+          'Approval confirmation did not reach this server within 90s. Ensure your Upstox Developer App Notifier URL matches the URL above (use your Published app URL, not ais-dev preview), or click "Login via Upstox OAuth".',
+        );
+        return;
+      }
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        await checkAutoTokenNow(targetBroker, targetName);
+      } finally {
+        inFlight = false;
+      }
+    }, 1200);
+  };
+
+  useEffect(() => {
+    if (!open || brokerStatus.connected) {
+      stopAutoTokenPolling();
+      if (brokerStatus.connected) setAutoTokenWaiting(false);
+      return;
+    }
+    if (brokerStatus.tokenRequestPending && autoTokenPollRef.current === null) {
+      startAutoTokenPolling(brokerStatus.broker, brokerStatus.brokerName);
+    }
+  }, [open, brokerStatus.connected, brokerStatus.tokenRequestPending, brokerStatus.broker, brokerStatus.brokerName]);
+
   useEffect(() => {
     const handleOAuthPayload = (data: { type?: string; error?: string } | null | undefined) => {
       if (!data) return;
       if (data.type === 'BROKER_OAUTH_SUCCESS' || data.type === 'FYERS_OAUTH_SUCCESS') {
         stopPolling();
+        stopAutoTokenPolling();
         try {
           popupRef.current?.close();
         } catch {
@@ -68,19 +155,33 @@ export function BrokerConnectionModal({
         }
         popupRef.current = null;
         setConnecting(false);
+        setAutoTokenWaiting(false);
         setError(null);
-        onStatusUpdated();
-        onNotify(`${brokerStatus.brokerName} daily session verified & live state reconciled.`, 'success');
+        onStatusUpdatedRef.current();
+        onNotifyRef.current(
+          `${brokerNameRef.current} daily session verified & live state reconciled.`,
+          'success',
+        );
       } else if (data.type === 'BROKER_OAUTH_ERROR' || data.type === 'FYERS_OAUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
         setConnecting(false);
-        setError(String(data.error || `${brokerStatus.brokerName} OAuth failed`));
+        setError(String(data.error || `${brokerNameRef.current} OAuth failed`));
       }
     };
 
     const handleMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
+      let redirectOrigin: string | null = null;
+      try {
+        if (redirectUriRef.current) {
+          redirectOrigin = new URL(redirectUriRef.current).origin;
+        }
+      } catch {
+        redirectOrigin = null;
+      }
+      if (event.origin !== window.location.origin && (!redirectOrigin || event.origin !== redirectOrigin)) {
+        return;
+      }
       handleOAuthPayload(event.data as { type?: string; error?: string });
     };
 
@@ -101,70 +202,111 @@ export function BrokerConnectionModal({
       window.removeEventListener('message', handleMessage);
       channel?.close();
       stopPolling();
+      stopAutoTokenPolling();
     };
-  }, [brokerStatus.brokerName, onStatusUpdated, onNotify]);
+  }, []);
 
   if (!open) return null;
 
   const callbackUrl = brokerStatus.redirectUri || `${window.location.origin}/auth/callback`;
 
   const handleLaunchOAuth = async () => {
+    stopPolling();
     setError(null);
+    setLastAuthUrl(null);
     setConnecting(true);
+
+    // Open synchronously inside click gesture so browsers allow the OTP+PIN login popup
+    const popup = window.open(
+      'about:blank',
+      `${brokerStatus.broker.toLowerCase()}_oauth_popup`,
+      'width=560,height=740',
+    );
+    if (popup) {
+      popupRef.current = popup;
+      try {
+        popup.document.write(
+          `<!doctype html><html><body style="font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#0b1019;color:#f1f5f9;"><div style="text-align:center;padding:24px;"><div style="font-weight:700;font-size:16px;margin-bottom:6px;">Opening ${brokerStatus.brokerName} Login…</div><div style="font-size:13px;color:#94a3b8;">Please wait while OTP &amp; PIN verification loads.</div></div></body></html>`,
+        );
+        popup.document.close();
+      } catch {
+        // ignore cross-window document restrictions
+      }
+    }
+
     try {
       const { url } = await api.getBrokerAuthUrl(brokerStatus.broker);
-      const popup = window.open(url, `${brokerStatus.broker.toLowerCase()}_oauth_popup`, 'width=600,height=720');
-      if (!popup) {
-        setConnecting(false);
-        setError('Popups are blocked by your browser. Allow popups for this site and retry.');
-        return;
+      setLastAuthUrl(url);
+      if (popup) {
+        try {
+          if (!popup.closed) {
+            popup.location.replace(url);
+            popup.focus();
+          }
+        } catch {
+          setError(
+            `Unable to redirect the ${brokerStatus.brokerName} popup. Click "Open ${brokerStatus.brokerName} Login in New Tab" below.`,
+          );
+        }
+      } else {
+        setError(
+          `Popups were blocked by your browser. Click "Open ${brokerStatus.brokerName} Login in New Tab" below.`,
+        );
       }
-      popupRef.current = popup;
-      stopPolling();
       let tickCount = 0;
       let inFlight = false;
       pollTimerRef.current = window.setInterval(async () => {
         tickCount += 1;
         let isClosed = false;
-        try {
-          isClosed = Boolean(popup.closed);
-        } catch {
-          isClosed = false;
+        if (popup) {
+          try {
+            isClosed = Boolean(popup.closed);
+          } catch {
+            isClosed = false;
+          }
         }
 
         if (!inFlight && (isClosed || tickCount % 2 === 0)) {
           inFlight = true;
+          let checkedAfterClose = isClosed;
           try {
             const list = await api.listBrokers();
             const updated = list.brokers.find((b) => b.id === brokerStatus.broker);
             if (updated?.connected || list.activeStatus.connected) {
               stopPolling();
               try {
-                popup.close();
+                popup?.close();
               } catch {
                 // ignore
               }
               popupRef.current = null;
               setConnecting(false);
-              onStatusUpdated();
-              onNotify(`${brokerStatus.brokerName} session connected.`, 'success');
+              setLastAuthUrl(null);
+              onStatusUpdatedRef.current();
+              onNotifyRef.current(`${brokerNameRef.current} session connected.`, 'success');
               return;
             }
           } catch {
-            // ignore
+            checkedAfterClose = false;
           } finally {
             inFlight = false;
           }
-        }
-
-        if (isClosed) {
-          stopPolling();
-          popupRef.current = null;
-          setConnecting(false);
+          if (popup && checkedAfterClose) {
+            stopPolling();
+            popupRef.current = null;
+            setConnecting(false);
+          }
         }
       }, 600);
     } catch (err) {
+      try {
+        popup?.close();
+      } catch {
+        // ignore
+      }
+      popupRef.current = null;
       setConnecting(false);
+      setLastAuthUrl(null);
       setError(err instanceof Error ? err.message : `Failed to build ${brokerStatus.brokerName} auth URL.`);
     }
   };
@@ -178,10 +320,13 @@ export function BrokerConnectionModal({
     }
     popupRef.current = null;
     setConnecting(false);
+    setLastAuthUrl(null);
   };
 
   const handleBackendConnect = async () => {
     cancelOAuthWait();
+    stopAutoTokenPolling();
+    setAutoTokenWaiting(false);
     setError(null);
     setBusy(true);
     try {
@@ -196,6 +341,33 @@ export function BrokerConnectionModal({
       setError(err instanceof Error ? err.message : `Failed to connect ${brokerStatus.brokerName}.`);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleAutoGenerateToken = async () => {
+    cancelOAuthWait();
+    setError(null);
+    setAutoTokenBusy(true);
+    try {
+      const res = await api.autoGenerateBrokerToken(brokerStatus.broker, {
+        pin: fyersPin.trim() || undefined,
+      });
+      if (res.mode === 'PENDING_APPROVAL') {
+        onNotify(res.message, 'info');
+        startAutoTokenPolling(brokerStatus.broker, brokerStatus.brokerName);
+      } else {
+        stopAutoTokenPolling();
+        setAutoTokenWaiting(false);
+        setFyersPin('');
+        onStatusUpdated();
+        onNotify(res.message || `${brokerStatus.brokerName} token auto-generated.`, 'success');
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : `Failed to auto-generate ${brokerStatus.brokerName} token.`,
+      );
+    } finally {
+      setAutoTokenBusy(false);
     }
   };
 
@@ -246,50 +418,172 @@ export function BrokerConnectionModal({
             <div>
               <div className="text-[10px] text-slate-400">Daily Expiry (IST)</div>
               <div className="text-slate-200 mt-0.5">
-                {brokerStatus.tokenExpiresAt ? formatTimeIst(brokerStatus.tokenExpiresAt) : '06:00 IST'}
+                {brokerStatus.tokenExpiresAt
+                  ? formatTimeIst(brokerStatus.tokenExpiresAt)
+                  : brokerStatus.broker === 'UPSTOX'
+                    ? '03:30 IST'
+                    : '06:00 IST'}
               </div>
             </div>
           </div>
 
-          {/* Backend Environment Variables Section */}
-          <div className="p-3 rounded bg-[#111827] border border-[#1F2A3C] space-y-2">
+          {!brokerStatus.connected && brokerStatus.healthStatus === 'TOKEN_EXPIRED' && (
+            <div className="p-3 rounded bg-amber-950/60 border border-amber-700/60 text-amber-200 flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-semibold text-amber-100">
+                  Daily {brokerStatus.brokerName} Token Expired or Invalidated
+                </div>
+                <p className="text-[11px] leading-relaxed text-amber-200/90">
+                  {brokerStatus.broker === 'UPSTOX'
+                    ? 'Upstox daily tokens expire at 03:30 IST or are invalidated on password/session reset. Use Auto-Generate Token (App Approval) or OAuth Login below to issue a fresh session.'
+                    : brokerStatus.broker === 'FYERS'
+                      ? 'Fyers daily tokens reset at 06:00 IST. Use Auto-Renew Token below (if your 15-day refresh token is active) or sign in via OAuth.'
+                      : 'The current token was rejected by the broker API. Generate a fresh session below.'}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Backend Environment Variables & Credential Options */}
+          <div className="p-3 rounded bg-[#111827] border border-[#1F2A3C] space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="text-[11px] font-semibold text-slate-200">
-                1. Backend Environment Variables (Server-Side Only)
+                1. Backend Credential Options &amp; Secret Status (Server-Side Only)
               </div>
-              <span
-                className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
-                  brokerStatus.hasAppCredentials
-                    ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
-                    : 'bg-amber-950 text-amber-300 border border-amber-700/60'
-                }`}
-              >
-                {brokerStatus.hasAppCredentials ? 'Detected on Backend' : 'Not Configured Yet'}
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
-              {brokerStatus.requiredEnvVars.map((envVar) => (
-                <span
-                  key={envVar}
-                  className="px-2 py-0.5 rounded bg-[#090D14] border border-[#1F2A3C] text-blue-300"
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onStatusUpdated();
+                    onNotify('Re-checked backend environment secrets.', 'info');
+                  }}
+                  className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#090D14] border border-[#24324A] text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
                 >
-                  {envVar}
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Re-check</span>
+                </button>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                    brokerStatus.hasAppCredentials
+                      ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
+                      : 'bg-amber-950 text-amber-300 border border-amber-700/60'
+                  }`}
+                >
+                  {brokerStatus.hasAppCredentials ? 'Detected on Backend' : 'Not Configured Yet'}
                 </span>
-              ))}
+              </div>
             </div>
+
+            {brokerStatus.credentialModes && brokerStatus.credentialModes.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {brokerStatus.credentialModes.map((mode) => {
+                    const active = selectedModeId === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => setSelectedModeId(mode.id)}
+                        className={`px-2.5 py-1 rounded text-[10px] font-semibold border cursor-pointer ${
+                          active
+                            ? 'bg-blue-600 text-white border-blue-500'
+                            : 'bg-[#090D14] text-slate-300 border-[#24324A] hover:border-slate-500'
+                        }`}
+                      >
+                        {mode.title}
+                      </button>
+                    );
+                  })}
+                </div>
+                {(() => {
+                  const activeMode =
+                    brokerStatus.credentialModes.find((m) => m.id === selectedModeId) ??
+                    brokerStatus.credentialModes[0];
+                  return (
+                    <div className="p-2 rounded bg-[#090D14] border border-[#1F2A3C] space-y-1.5">
+                      <p className="text-[10px] text-slate-300 leading-relaxed">{activeMode.summary}</p>
+                      <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                        {activeMode.vars.map((v) => {
+                          const chk = brokerStatus.envVarChecks?.find((c) => c.name === v);
+                          return (
+                            <span
+                              key={v}
+                              className={`px-1.5 py-0.5 rounded border ${
+                                chk?.set
+                                  ? 'bg-emerald-950/70 border-emerald-700/60 text-emerald-300'
+                                  : 'bg-amber-950/70 border-amber-700/60 text-amber-300'
+                              }`}
+                            >
+                              {chk?.set ? '✓' : '✗'} {v}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+
+            {brokerStatus.envVarChecks && brokerStatus.envVarChecks.length > 0 ? (
+              <div className="space-y-1">
+                {brokerStatus.envVarChecks.map((item) => (
+                  <div
+                    key={item.name}
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#090D14] border border-[#1F2A3C]"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono text-[11px] text-blue-300">{item.name}</span>
+                      <span className="ml-2 text-[10px] text-slate-400">{item.hint}</span>
+                    </div>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                        item.set
+                          ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/50'
+                          : item.optional
+                            ? 'bg-slate-800 text-slate-400 border border-slate-700'
+                            : 'bg-amber-950 text-amber-300 border border-amber-700/50'
+                      }`}
+                    >
+                      {item.set ? 'Detected' : item.optional ? 'Optional' : 'Missing'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                {brokerStatus.requiredEnvVars.map((envVar) => (
+                  <span
+                    key={envVar}
+                    className="px-2 py-0.5 rounded bg-[#090D14] border border-[#1F2A3C] text-blue-300"
+                  >
+                    {envVar}
+                  </span>
+                ))}
+              </div>
+            )}
+
             <p className="text-[10px] text-slate-400 leading-relaxed">
-              Place these credentials in your backend environment (.env / Secrets) and restart the server. Secrets stay strictly server-side and are never sent to the browser.
+              Manage these variables in AI Studio Settings &rarr; Secrets (then re-publish) or in your local backend .env file. Secrets stay strictly server-side.
             </p>
           </div>
 
           {/* OAuth Redirect URI Notice for OAuth Brokers */}
           {brokerStatus.authFlow === 'OAUTH_DAILY' && (
             <div className="p-3 rounded bg-[#111827] border border-[#1F2A3C] space-y-1.5">
-              <div className="text-[11px] font-semibold text-slate-200">
-                2. Redirect Callback URL for {brokerStatus.brokerName} Developer Portal
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] font-semibold text-slate-200">
+                  2. Active Redirect Callback URL for {brokerStatus.brokerName} Developer Portal
+                </div>
+                <span className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-[#090D14] border border-[#24324A] text-slate-300">
+                  {brokerStatus.redirectUriSource === 'ENV_OVERRIDE'
+                    ? 'Custom Secret Override'
+                    : 'Auto (APP_URL)'}
+                </span>
               </div>
               <div className="flex items-center gap-2 font-mono text-[11px] bg-[#090D14] px-2.5 py-1.5 rounded border border-[#1F2A3C]">
-                <span className="flex-1 truncate text-blue-300">{callbackUrl}</span>
+                <span className="flex-1 break-all select-all text-blue-300">{callbackUrl}</span>
                 <button
                   type="button"
                   onClick={() => {
@@ -301,8 +595,68 @@ export function BrokerConnectionModal({
                   <Copy className="w-3.5 h-3.5" />
                 </button>
               </div>
+              {(() => {
+                try {
+                  if (callbackUrl) {
+                    const cbUrl = new URL(callbackUrl);
+                    const isExternalOverride =
+                      brokerStatus.redirectUriSource === 'ENV_OVERRIDE' &&
+                      !cbUrl.pathname.includes('/auth/callback');
+                    if (isExternalOverride) {
+                      return (
+                        <p className="text-[10px] text-amber-200 bg-amber-950/60 border border-amber-700/60 rounded px-2.5 py-1.5 leading-relaxed">
+                          Custom override points to <code className="font-mono">{cbUrl.origin}</code> (outside StrikeX). After signing in, copy the full redirected popup URL (containing <code className="font-mono">?code=</code> or <code className="font-mono">?auth_code=</code>) into <strong>Exchange Code</strong> below — or remove the redirect override secret so StrikeX auto-completes login.
+                        </p>
+                      );
+                    }
+                    if (cbUrl.origin !== window.location.origin) {
+                      return (
+                        <p className="text-[10px] text-blue-200 bg-blue-950/50 border border-blue-700/50 rounded px-2.5 py-1.5 leading-relaxed">
+                          Cross-origin 1-click OAuth opener sync is active between{' '}
+                          <code className="font-mono">{window.location.origin}</code> and{' '}
+                          <code className="font-mono">{cbUrl.origin}</code>. If popups are blocked, click{' '}
+                          <strong>Copy Auth Code</strong> in the popup and paste it into <strong>Exchange Code</strong> below.
+                        </p>
+                      );
+                    }
+                  }
+                } catch {
+                  // ignore
+                }
+                return null;
+              })()}
+              {brokerStatus.broker === 'UPSTOX' && brokerStatus.notifierUrl && (
+                <div className="pt-2 space-y-1 border-t border-[#1F2A3C]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-200">
+                      Upstox Automated Token Notifier Webhook URL
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-emerald-950/70 border border-emerald-700/50 text-emerald-300">
+                      v3 Auto-Token
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 font-mono text-[11px] bg-[#090D14] px-2.5 py-1.5 rounded border border-[#1F2A3C]">
+                    <span className="flex-1 break-all select-all text-emerald-300">
+                      {brokerStatus.notifierUrl}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(brokerStatus.notifierUrl!);
+                        onNotify('Upstox Notifier Webhook URL copied.', 'info');
+                      }}
+                      className="text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Set this once as your Notifier URL in account.upstox.com/developer/apps to enable 1-tap automated token generation via Upstox app/WhatsApp approval.
+                  </p>
+                </div>
+              )}
               <p className="text-[10px] text-slate-400 leading-relaxed">
-                Ensure your {brokerStatus.brokerName} Developer Portal Redirect URL matches this exact URL (published URLs differ from preview URLs).
+                Cloud Run uses dynamic outbound IPs (not your local IP). If your broker enforces SEBI Static IP whitelisting, self-host locally on your static-IP machine.
               </p>
             </div>
           )}
@@ -312,10 +666,71 @@ export function BrokerConnectionModal({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-[11px] font-semibold text-slate-200">
                 {brokerStatus.authFlow === 'OAUTH_DAILY'
-                  ? `3. Authenticate Daily ${brokerStatus.brokerName} Session`
-                  : `2. Verify Backend ${brokerStatus.brokerName} Session`}
+                  ? `3. Authenticate & Auto-Renew ${brokerStatus.brokerName} Session`
+                  : `2. Authenticate & Verify ${brokerStatus.brokerName} Session`}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {brokerStatus.broker === 'UPSTOX' && brokerStatus.hasAppCredentials && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={autoTokenBusy || autoTokenWaiting}
+                      onClick={handleAutoGenerateToken}
+                      className="px-3.5 py-1.5 text-xs font-semibold rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${autoTokenWaiting || autoTokenBusy ? 'animate-spin' : ''}`} />
+                      <span>
+                        {autoTokenWaiting
+                          ? 'Waiting for Upstox Approval...'
+                          : autoTokenBusy
+                            ? 'Requesting...'
+                            : 'Auto-Generate Token (App Approval)'}
+                      </span>
+                    </button>
+                    {autoTokenWaiting && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await checkAutoTokenNow(
+                              brokerStatus.broker,
+                              brokerStatus.brokerName,
+                            );
+                            if (!ok) {
+                              onNotify('No approved token received at the webhook yet.', 'info');
+                            }
+                          }}
+                          className="px-2.5 py-1.5 text-xs font-semibold rounded border border-indigo-500/60 bg-indigo-950/60 text-indigo-200 hover:bg-indigo-900/60 cursor-pointer"
+                        >
+                          Check Now
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            stopAutoTokenPolling();
+                            setAutoTokenWaiting(false);
+                          }}
+                          className="px-2.5 py-1.5 text-xs font-semibold rounded border border-[#2B3A55] text-slate-300 hover:text-white cursor-pointer"
+                        >
+                          Cancel Wait
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+                {brokerStatus.broker === 'ANGELONE' && brokerStatus.hasAppCredentials && (
+                  <button
+                    type="button"
+                    disabled={autoTokenBusy}
+                    onClick={handleAutoGenerateToken}
+                    className="px-3.5 py-1.5 text-xs font-semibold rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${autoTokenBusy ? 'animate-spin' : ''}`} />
+                    <span>
+                      {autoTokenBusy ? 'Generating Session...' : 'Auto-Generate Session (TOTP + MPIN)'}
+                    </span>
+                  </button>
+                )}
                 {brokerStatus.authFlow === 'OAUTH_DAILY' && (
                   <>
                     <button
@@ -348,7 +763,7 @@ export function BrokerConnectionModal({
                   onClick={handleBackendConnect}
                   className="px-3.5 py-1.5 text-xs font-semibold rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white cursor-pointer"
                 >
-                  {busy ? 'Verifying...' : 'Verify Backend Token / Login'}
+                  {busy ? 'Verifying...' : 'Verify Direct Token / Connect'}
                 </button>
                 {brokerStatus.connected && (
                   <button
@@ -365,6 +780,96 @@ export function BrokerConnectionModal({
                 )}
               </div>
             </div>
+
+            {(brokerStatus.broker === 'UPSTOX' &&
+              (brokerStatus.notifierUrl?.includes('ais-dev-') ||
+                window.location.hostname.startsWith('ais-dev-'))) && (
+              <div className="p-2.5 rounded bg-amber-950/50 border border-amber-700/50 text-amber-200 text-[11px] leading-relaxed">
+                You are on an AI Studio private preview URL, which blocks incoming webhooks from Upstox. Use{' '}
+                <strong>Login via Upstox OAuth</strong> above inside preview, or open your Published app URL for 1-tap App Approval.
+              </div>
+            )}
+
+            {autoTokenWaiting && brokerStatus.broker === 'UPSTOX' && (
+              <div className="p-2.5 rounded bg-indigo-950/60 border border-indigo-700/60 text-indigo-200 flex items-center gap-2">
+                <RefreshCw className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
+                <span>
+                  Approval request sent to your Upstox app &amp; WhatsApp — tap <strong>Approve</strong> to connect automatically.
+                </span>
+              </div>
+            )}
+
+            {brokerStatus.broker === 'FYERS' && brokerStatus.hasAppCredentials && !brokerStatus.connected && (
+              <div className="p-2.5 rounded bg-[#090D14] border border-[#1F2A3C] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-200">
+                    Fyers Automatic Daily Renewal (15-Day Refresh Token)
+                  </span>
+                  <div className="flex items-center gap-1.5 text-[10px]">
+                    <span
+                      className={`px-1.5 py-0.5 rounded border ${
+                        brokerStatus.hasRefreshToken
+                          ? 'bg-emerald-950/70 border-emerald-700/60 text-emerald-300'
+                          : 'bg-slate-800 border-slate-700 text-slate-400'
+                      }`}
+                    >
+                      {brokerStatus.hasRefreshToken ? 'Refresh Token Ready' : '1st OAuth Login Needed'}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded border ${
+                        brokerStatus.hasPinConfigured
+                          ? 'bg-emerald-950/70 border-emerald-700/60 text-emerald-300'
+                          : 'bg-slate-800 border-slate-700 text-slate-400'
+                      }`}
+                    >
+                      {brokerStatus.hasPinConfigured ? 'PIN Saved' : 'PIN Not Saved'}
+                    </span>
+                  </div>
+                </div>
+                {brokerStatus.hasRefreshToken ? (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={fyersPin}
+                      onChange={(e) => setFyersPin(e.target.value)}
+                      placeholder={
+                        brokerStatus.hasPinConfigured
+                          ? 'PIN saved on server (enter only to override)'
+                          : '4-digit Fyers PIN (if not in Secrets)'
+                      }
+                      className="flex-1 px-2.5 py-1.5 font-mono text-xs bg-[#0E141F] border border-[#1F2A3C] rounded text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={autoTokenBusy || (!brokerStatus.hasPinConfigured && !fyersPin.trim())}
+                      onClick={handleAutoGenerateToken}
+                      className="px-3 py-1.5 text-xs font-semibold rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${autoTokenBusy ? 'animate-spin' : ''}`} />
+                      <span>{autoTokenBusy ? 'Renewing...' : 'Auto-Renew Token'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-[10px] text-slate-400">
+                    Complete OAuth Login once to capture your 15-day refresh_token. Future sessions auto-renew automatically (set FYERS_PIN in Secrets or enter below once unlocked).
+                  </p>
+                )}
+              </div>
+            )}
+
+            {connecting && lastAuthUrl && (
+              <a
+                href={lastAuthUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="w-full py-2 px-3 rounded bg-blue-950/70 border border-blue-700 text-blue-200 hover:bg-blue-900/70 font-semibold text-center inline-flex items-center justify-center gap-1.5"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open {brokerStatus.brokerName} Login in New Tab</span>
+              </a>
+            )}
 
             {brokerStatus.authFlow === 'OAUTH_DAILY' && (
               <div className="flex items-center gap-2">

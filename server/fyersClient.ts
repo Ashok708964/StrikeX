@@ -15,8 +15,19 @@ import type {
 } from '../shared/types.ts';
 import { decryptSecret, encryptSecret, maskCredential, sha256Hex } from './crypto.ts';
 import { appendAuditLog, db } from './db.ts';
-import { getFyersRedirectUri } from './oauthHelpers.ts';
 import {
+  getBrokerCredentialModes,
+  getBrokerEnvChecks,
+  getBrokerRedirectUriSource,
+  getFyersRedirectUri,
+} from './oauthHelpers.ts';
+import {
+  clearEnvTokenRejection,
+  isEnvTokenRejected,
+  markBrokerSessionExpired,
+} from './tokenState.ts';
+import {
+  ensureLiveMcxFrontMonthFutures,
   getInstrument,
   UNDERLYINGS,
   updateUnderlyingExpiries,
@@ -91,6 +102,8 @@ interface StoredBrokerRow {
   app_id_enc: string | null;
   secret_id_enc: string | null;
   access_token_enc: string | null;
+  refresh_token_enc: string | null;
+  pin_enc: string | null;
   token_expires_at: number | null;
   client_id: string | null;
   client_name: string | null;
@@ -105,9 +118,17 @@ interface ResolvedFyersCredentials {
   secretId: string;
   source: 'USER_VAULT' | 'ENV';
   accessToken: string | null;
+  refreshToken: string | null;
+  pin: string | null;
   tokenExpiresAt: number | null;
   row: StoredBrokerRow | undefined;
 }
+
+const fyersRefreshInFlight = new Map<
+  string,
+  Promise<{ ok: true; clientId: string; clientName: string } | { ok: false; error: string }>
+>();
+const fyersRefreshCooldownUntil = new Map<string, number>();
 
 /**
  * Fyers access tokens expire daily at 06:00 IST (00:30 UTC).
@@ -132,29 +153,56 @@ export function getResolvedFyersCredentials(userId: string): ResolvedFyersCreden
   const vaultAppId = decryptSecret(row?.app_id_enc);
   const vaultSecretId = decryptSecret(row?.secret_id_enc);
   const accessToken = decryptSecret(row?.access_token_enc);
+  const storedRefreshToken = decryptSecret(row?.refresh_token_enc);
+  const storedPin = decryptSecret(row?.pin_enc);
+  const isStoredExpired = Boolean(
+    row?.health_status === 'TOKEN_EXPIRED' ||
+      (row?.token_expires_at && row.token_expires_at <= Date.now()),
+  );
 
   const envAppId = process.env['FYERS_APP_ID']?.trim();
-  const envSecretId = process.env['FYERS_SECRET_ID']?.trim() || '';
-  const envAccessToken = process.env['FYERS_ACCESS_TOKEN']?.trim() || null;
+  const envSecretId =
+    process.env['FYERS_SECRET_ID']?.trim() ||
+    process.env['FYERS_SECRET_KEY']?.trim() ||
+    process.env['FYERS_APP_SECRET']?.trim() ||
+    process.env['FYERS_CLIENT_SECRET']?.trim() ||
+    '';
+  const rawEnvAccessToken = process.env['FYERS_ACCESS_TOKEN']?.trim() || null;
+  const envAccessToken =
+    rawEnvAccessToken && !isEnvTokenRejected(userId, 'FYERS', rawEnvAccessToken)
+      ? rawEnvAccessToken
+      : null;
+  const envRefreshToken = process.env['FYERS_REFRESH_TOKEN']?.trim() || null;
+  const envPin = process.env['FYERS_PIN']?.trim() || null;
 
-  if (vaultAppId && (vaultSecretId || accessToken || envAccessToken)) {
+  const effectiveToken = !isStoredExpired && accessToken ? accessToken : envAccessToken;
+  const effectiveExpiresAt =
+    !isStoredExpired && accessToken ? (row?.token_expires_at ?? null) : null;
+  const effectiveRefreshToken = storedRefreshToken || envRefreshToken;
+  const effectivePin = storedPin || envPin;
+
+  if (vaultAppId && (vaultSecretId || effectiveToken || effectiveRefreshToken)) {
     return {
       appId: vaultAppId,
       secretId: vaultSecretId || envSecretId,
       source: 'USER_VAULT',
-      accessToken: accessToken || envAccessToken,
-      tokenExpiresAt: accessToken ? (row?.token_expires_at ?? null) : null,
+      accessToken: effectiveToken,
+      refreshToken: effectiveRefreshToken,
+      pin: effectivePin,
+      tokenExpiresAt: effectiveExpiresAt,
       row,
     };
   }
 
-  if (envAppId && (envSecretId || envAccessToken)) {
+  if (envAppId && (envSecretId || effectiveToken || effectiveRefreshToken)) {
     return {
       appId: envAppId,
       secretId: envSecretId,
       source: 'ENV',
-      accessToken: accessToken || envAccessToken,
-      tokenExpiresAt: accessToken ? (row?.token_expires_at ?? null) : null,
+      accessToken: effectiveToken,
+      refreshToken: effectiveRefreshToken,
+      pin: effectivePin,
+      tokenExpiresAt: effectiveExpiresAt,
       row,
     };
   }
@@ -198,11 +246,26 @@ export function saveUserFyersCredentials(params: {
   });
 }
 
+export function saveUserFyersPin(userId: string, pin: string): void {
+  const cleaned = pin.trim();
+  if (!cleaned) return;
+  const now = Date.now();
+  const pinEnc = encryptSecret(cleaned);
+  db.prepare(
+    `INSERT INTO broker_connections (user_id, broker, pin_enc, static_ip_note, health_status, updated_at)
+     VALUES (?, 'FYERS', ?, '', 'DISCONNECTED', ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       pin_enc = excluded.pin_enc,
+       updated_at = excluded.updated_at`,
+  ).run(userId, pinEnc, now);
+}
+
 export function disconnectFyersBroker(userId: string): void {
   const now = Date.now();
   db.prepare(
     `UPDATE broker_connections
-     SET access_token_enc = NULL, token_expires_at = NULL, health_status = 'DISCONNECTED', updated_at = ?
+     SET access_token_enc = NULL, refresh_token_enc = NULL, token_expires_at = NULL,
+         health_status = 'DISCONNECTED', updated_at = ?
      WHERE user_id = ?`,
   ).run(now, userId);
 
@@ -268,6 +331,7 @@ export async function exchangeFyersAuthCode(
       code?: number;
       message?: string;
       access_token?: string;
+      refresh_token?: string;
     };
 
     if (!resp.ok || data.s !== 'ok' || !data.access_token) {
@@ -281,8 +345,11 @@ export async function exchangeFyersAuthCode(
     }
 
     const tokenEnc = encryptSecret(data.access_token);
+    const refreshTokenEnc = data.refresh_token ? encryptSecret(data.refresh_token) : null;
     const expiresAt = computeNextFyersTokenExpiry();
     const now = Date.now();
+    clearEnvTokenRejection(userId, 'FYERS');
+    fyersRefreshCooldownUntil.delete(userId);
 
     // Verify profile immediately
     let clientId = 'FYERS_CLIENT';
@@ -307,26 +374,27 @@ export async function exchangeFyersAuthCode(
 
     db.prepare(
       `INSERT INTO broker_connections (
-         user_id, broker, access_token_enc, token_expires_at, client_id, client_name,
+         user_id, broker, access_token_enc, refresh_token_enc, token_expires_at, client_id, client_name,
          static_ip_note, health_status, last_health_check_at, updated_at
-       ) VALUES (?, 'FYERS', ?, ?, ?, ?, '', 'HEALTHY', ?, ?)
+       ) VALUES (?, 'FYERS', ?, ?, ?, ?, ?, '', 'HEALTHY', ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET
          broker = 'FYERS',
          access_token_enc = excluded.access_token_enc,
+         refresh_token_enc = COALESCE(excluded.refresh_token_enc, broker_connections.refresh_token_enc),
          token_expires_at = excluded.token_expires_at,
          client_id = excluded.client_id,
          client_name = excluded.client_name,
          health_status = 'HEALTHY',
          last_health_check_at = excluded.last_health_check_at,
          updated_at = excluded.updated_at`,
-    ).run(userId, tokenEnc, expiresAt, clientId, clientName, now, now);
+    ).run(userId, tokenEnc, refreshTokenEnc, expiresAt, clientId, clientName, now, now);
 
     appendAuditLog({
       userId,
       mode: 'LIVE',
       eventType: 'FYERS_AUTH_VERIFIED',
       summary: `Fyers daily 2FA session established for ${clientId} (${clientName}).`,
-      details: { expiresAt },
+      details: { expiresAt, hasRefreshToken: Boolean(refreshTokenEnc) },
     });
 
     return { ok: true, clientId, clientName };
@@ -338,20 +406,194 @@ export async function exchangeFyersAuthCode(
   }
 }
 
+export async function refreshFyersAccessToken(
+  userId: string,
+  pinOverride?: string,
+  force = false,
+): Promise<{ ok: true; clientId: string; clientName: string } | { ok: false; error: string }> {
+  const inFlight = fyersRefreshInFlight.get(userId);
+  if (inFlight) return inFlight;
+
+  if (!force && !pinOverride) {
+    const cooldownUntil = fyersRefreshCooldownUntil.get(userId) ?? 0;
+    if (cooldownUntil > Date.now()) {
+      return { ok: false, error: 'Fyers auto-renewal cooling down after recent failure.' };
+    }
+  }
+
+  const task = (async (): Promise<
+    { ok: true; clientId: string; clientName: string } | { ok: false; error: string }
+  > => {
+    const creds = getResolvedFyersCredentials(userId);
+    if (!creds || !creds.appId || !creds.secretId) {
+      return {
+        ok: false,
+        error: 'Set FYERS_APP_ID and FYERS_SECRET_ID in Settings > Secrets for auto-renewal.',
+      };
+    }
+    const refreshToken = creds.refreshToken;
+    if (!refreshToken) {
+      return {
+        ok: false,
+        error:
+          'No Fyers refresh_token saved yet. Complete one Fyers OAuth login (or set FYERS_REFRESH_TOKEN) to enable automatic daily renewal.',
+      };
+    }
+    const pin = (pinOverride?.trim() || creds.pin || '').trim();
+    if (!pin) {
+      return {
+        ok: false,
+        error:
+          'Enter your 4-digit Fyers trading PIN below (or set FYERS_PIN in Settings > Secrets) to auto-generate today’s access token.',
+      };
+    }
+
+    const appIdHash = sha256Hex(`${creds.appId}:${creds.secretId}`);
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      const resp = await fetch(`${FYERS_API_BASE}/validate-refresh-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          appIdHash,
+          refresh_token: refreshToken,
+          pin,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      const data = (await resp.json()) as {
+        s?: string;
+        code?: number;
+        message?: string;
+        access_token?: string;
+        refresh_token?: string;
+      };
+
+      if (!resp.ok || data.s !== 'ok' || !data.access_token) {
+        fyersRefreshCooldownUntil.set(userId, Date.now() + 30_000);
+        appendAuditLog({
+          userId,
+          mode: 'SYSTEM',
+          eventType: 'FYERS_AUTO_RENEW_FAILED',
+          summary: `Fyers automatic token renewal failed: ${data.message || resp.statusText}`,
+        });
+        return {
+          ok: false,
+          error: data.message || 'Fyers rejected refresh_token or PIN. Re-login via OAuth.',
+        };
+      }
+
+      if (pinOverride?.trim()) {
+        saveUserFyersPin(userId, pinOverride.trim());
+      }
+
+      const tokenEnc = encryptSecret(data.access_token);
+      const nextRefreshEnc = data.refresh_token ? encryptSecret(data.refresh_token) : null;
+      const expiresAt = computeNextFyersTokenExpiry();
+      const now = Date.now();
+      clearEnvTokenRejection(userId, 'FYERS');
+      fyersRefreshCooldownUntil.delete(userId);
+
+      let clientId = creds.row?.client_id || 'FYERS_CLIENT';
+      let clientName = creds.row?.client_name || 'Fyers Trader';
+      try {
+        const profRes = await fetch(`${FYERS_API_BASE}/profile`, {
+          headers: { Authorization: `${creds.appId}:${data.access_token}` },
+        });
+        if (profRes.ok) {
+          const prof = (await profRes.json()) as {
+            s?: string;
+            data?: { fy_id?: string; name?: string };
+          };
+          if (prof.s === 'ok' && prof.data) {
+            clientId = prof.data.fy_id || clientId;
+            clientName = prof.data.name || clientName;
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+
+      db.prepare(
+        `INSERT INTO broker_connections (
+           user_id, broker, access_token_enc, refresh_token_enc, token_expires_at, client_id, client_name,
+           static_ip_note, health_status, last_health_check_at, updated_at
+         ) VALUES (?, 'FYERS', ?, ?, ?, ?, ?, '', 'HEALTHY', ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           broker = 'FYERS',
+           access_token_enc = excluded.access_token_enc,
+           refresh_token_enc = COALESCE(excluded.refresh_token_enc, broker_connections.refresh_token_enc),
+           token_expires_at = excluded.token_expires_at,
+           client_id = excluded.client_id,
+           client_name = excluded.client_name,
+           health_status = 'HEALTHY',
+           last_health_check_at = excluded.last_health_check_at,
+           updated_at = excluded.updated_at`,
+      ).run(userId, tokenEnc, nextRefreshEnc, expiresAt, clientId, clientName, now, now);
+
+      appendAuditLog({
+        userId,
+        mode: 'LIVE',
+        eventType: 'FYERS_TOKEN_AUTO_RENEWED',
+        summary: `Fyers daily access token auto-renewed via refresh_token for ${clientId}.`,
+        details: { expiresAt },
+      });
+
+      return { ok: true, clientId, clientName };
+    } catch (err) {
+      fyersRefreshCooldownUntil.set(userId, Date.now() + 20_000);
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Network error renewing Fyers token.',
+      };
+    }
+  })();
+
+  fyersRefreshInFlight.set(userId, task);
+  try {
+    return await task;
+  } finally {
+    fyersRefreshInFlight.delete(userId);
+  }
+}
+
 async function fyersFetch<T>(
   userId: string,
   url: string,
-  options: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown; timeoutMs?: number } = {},
+  options: {
+    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+    body?: unknown;
+    timeoutMs?: number;
+    allowAutoRefresh?: boolean;
+  } = {},
 ): Promise<{ ok: true; data: T } | { ok: false; error: string; ambiguous?: boolean; status?: number }> {
-  const creds = getResolvedFyersCredentials(userId);
+  let creds = getResolvedFyersCredentials(userId);
+  const expiredOrMissing =
+    !creds ||
+    !creds.accessToken ||
+    Boolean(creds.tokenExpiresAt && creds.tokenExpiresAt <= Date.now());
+
+  if (expiredOrMissing && options.allowAutoRefresh !== false && creds?.refreshToken && creds?.pin) {
+    const renewed = await refreshFyersAccessToken(userId);
+    if (renewed.ok) {
+      creds = getResolvedFyersCredentials(userId);
+    }
+  }
+
   if (!creds || !creds.accessToken) {
-    return { ok: false, error: 'Fyers broker session is not connected.' };
+    return { ok: false, error: 'Fyers broker session is not connected.', status: 401 };
   }
   if (creds.tokenExpiresAt && creds.tokenExpiresAt <= Date.now()) {
-    db.prepare(
-      `UPDATE broker_connections SET health_status = 'TOKEN_EXPIRED', updated_at = ? WHERE user_id = ?`,
-    ).run(Date.now(), userId);
-    return { ok: false, error: 'Fyers daily access token expired (06:00 IST reset). Re-authenticate.' };
+    markBrokerSessionExpired(userId, 'FYERS', creds.accessToken);
+    return {
+      ok: false,
+      error: 'Fyers daily access token expired (06:00 IST reset). Re-authenticate.',
+      status: 401,
+    };
   }
 
   const limiter = getLimiter(userId);
@@ -392,9 +634,13 @@ async function fyersFetch<T>(
     }
 
     if (resp.status === 401 || Number(json['code']) === -16 || Number(json['code']) === -17) {
-      db.prepare(
-        `UPDATE broker_connections SET health_status = 'TOKEN_EXPIRED', updated_at = ? WHERE user_id = ?`,
-      ).run(Date.now(), userId);
+      markBrokerSessionExpired(userId, 'FYERS', creds.accessToken);
+      if (options.allowAutoRefresh !== false && creds.refreshToken && creds.pin) {
+        const renewed = await refreshFyersAccessToken(userId);
+        if (renewed.ok) {
+          return fyersFetch<T>(userId, url, { ...options, allowAutoRefresh: false });
+        }
+      }
       return {
         ok: false,
         error: String(json['message'] || 'Fyers access token expired or revoked.'),
@@ -490,8 +736,9 @@ export function getBrokerStatus(userId: string): BrokerStatus {
   const isExpired = Boolean(creds?.tokenExpiresAt && creds.tokenExpiresAt <= Date.now());
   const connected = hasToken && !isExpired;
   let healthStatus: BrokerStatus['healthStatus'] = 'DISCONNECTED';
-  if (isExpired && hasToken) healthStatus = 'TOKEN_EXPIRED';
-  else if (connected) {
+  if ((isExpired && hasToken) || (!connected && row?.health_status === 'TOKEN_EXPIRED')) {
+    healthStatus = 'TOKEN_EXPIRED';
+  } else if (connected) {
     healthStatus =
       (row?.health_status as BrokerStatus['healthStatus']) === 'DEGRADED'
         ? 'DEGRADED'
@@ -509,7 +756,7 @@ export function getBrokerStatus(userId: string): BrokerStatus {
     healthStatus,
     clientId: row?.client_id ?? process.env['FYERS_CLIENT_ID']?.trim() ?? null,
     clientName: row?.client_name ?? null,
-    tokenExpiresAt: row?.token_expires_at ?? null,
+    tokenExpiresAt: connected ? (row?.token_expires_at ?? null) : null,
     staticIpNote: row?.static_ip_note ?? '',
     lastReconciledAt: row?.last_reconciled_at ?? null,
     lastHealthCheckAt: row?.last_health_check_at ?? null,
@@ -517,7 +764,19 @@ export function getBrokerStatus(userId: string): BrokerStatus {
     rateLimitRemainingMin: headroom.minRemaining,
     liveFunds: connected ? (cachedFunds.get(userId) ?? null) : null,
     redirectUri: getFyersRedirectUri('/auth/callback'),
-    requiredEnvVars: ['FYERS_APP_ID', 'FYERS_SECRET_ID', 'FYERS_ACCESS_TOKEN (optional)'],
+    redirectUriSource: getBrokerRedirectUriSource('fyers'),
+    hasRefreshToken: Boolean(creds?.refreshToken),
+    hasPinConfigured: Boolean(creds?.pin),
+    autoTokenSupported: true,
+    requiredEnvVars: [
+      'FYERS_APP_ID',
+      'FYERS_SECRET_ID',
+      'FYERS_PIN (optional)',
+      'FYERS_ACCESS_TOKEN (optional)',
+      'FYERS_REDIRECT_URI (optional)',
+    ],
+    envVarChecks: getBrokerEnvChecks('FYERS'),
+    credentialModes: getBrokerCredentialModes('FYERS'),
   };
 }
 
@@ -528,9 +787,22 @@ export async function checkFyersHealthAndFunds(userId: string): Promise<BrokerSt
     `${FYERS_API_BASE}/profile`,
   );
   if (!prof.ok) {
-    db.prepare(
-      `UPDATE broker_connections SET health_status = ?, last_health_check_at = ?, updated_at = ? WHERE user_id = ?`,
-    ).run(prof.status === 401 ? 'TOKEN_EXPIRED' : 'DEGRADED', now, now, userId);
+    if (prof.status === 401) {
+      markBrokerSessionExpired(userId, 'FYERS');
+      db.prepare(`UPDATE broker_connections SET last_health_check_at = ?, updated_at = ? WHERE user_id = ?`).run(
+        now,
+        now,
+        userId,
+      );
+    } else {
+      const existing = db
+        .prepare(`SELECT health_status FROM broker_connections WHERE user_id = ?`)
+        .get(userId) as { health_status?: string } | undefined;
+      const nextHealth = existing?.health_status === 'TOKEN_EXPIRED' ? 'TOKEN_EXPIRED' : 'DEGRADED';
+      db.prepare(
+        `UPDATE broker_connections SET health_status = ?, last_health_check_at = ?, updated_at = ? WHERE user_id = ?`,
+      ).run(nextHealth, now, now, userId);
+    }
     return getBrokerStatus(userId);
   }
 
@@ -1008,46 +1280,55 @@ export async function reconcileFyersLiveState(
   return run;
 }
 
-const LEGACY_FAKE_EXPIRY_RE = /(?:26DEC|02JAN|03JAN|09JAN|10JAN|30JAN|31JAN|27FEB)\d*(?:CE|PE|FUT)$/i;
+const LEGACY_FAKE_EXPIRY_RE = /(?:02JAN|03JAN|09JAN|10JAN|30JAN|31JAN|27FEB)\d*(?:CE|PE|FUT)$/i;
+const UPSTOX_CANONICAL_OPT_RE = /:(?:NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|BANKEX)\d{6}\d+(?:CE|PE)$/i;
+const invalidQuoteSymbols = new Map<string, number>(); // sym -> expiresAt
+const INVALID_SYMBOL_CACHE_MS = 5 * 60_000;
 
 export async function fetchFyersLiveQuotes(
   userId: string,
   symbols: string[],
 ): Promise<Map<string, Partial<QuoteTick>>> {
   const result = new Map<string, Partial<QuoteTick>>();
+  const now = Date.now();
   const cleaned = Array.from(
     new Set(
       symbols
         .map((s) => s.trim().toUpperCase())
-        .filter((s) => s.includes(':') && !LEGACY_FAKE_EXPIRY_RE.test(s)),
+        .filter((s) => {
+          if (!s.includes(':') || LEGACY_FAKE_EXPIRY_RE.test(s) || UPSTOX_CANONICAL_OPT_RE.test(s)) {
+            return false;
+          }
+          const blockedUntil = invalidQuoteSymbols.get(s);
+          if (blockedUntil && blockedUntil > now) return false;
+          if (blockedUntil) invalidQuoteSymbols.delete(s);
+          return true;
+        }),
     ),
   );
   if (cleaned.length === 0) return result;
 
-  // Fyers /data/quotes accepts up to 50 symbols per call; chunk into max 2 batches (90 symbols)
-  const chunks: string[][] = [];
-  for (let i = 0; i < Math.min(cleaned.length, 90); i += 45) {
-    chunks.push(cleaned.slice(i, i + 45));
-  }
+  // Prioritize index benchmarks & active contracts first
+  cleaned.sort((a, b) => {
+    const aIdx = a.endsWith('-INDEX') ? 0 : 1;
+    const bIdx = b.endsWith('-INDEX') ? 0 : 1;
+    return aIdx - bIdx;
+  });
 
-  for (const chunk of chunks) {
-    const batch = chunk.join(',');
-    const res = await fyersFetch<{
-      d?: Array<{ n?: string; s?: string; v?: Record<string, unknown> }>;
-    }>(userId, `${FYERS_DATA_BASE}/quotes?symbols=${encodeURIComponent(batch)}`, {
-      timeoutMs: 5000,
-    });
-    if (!res.ok || !Array.isArray(res.data.d)) continue;
-
-    const now = Date.now();
-    for (const item of res.data.d) {
-      if (!item.n || item.s === 'error') continue;
+  const ingestFyersQuoteItems = (items: Array<{ n?: string; s?: string; v?: Record<string, unknown> }>) => {
+    const ts = Date.now();
+    for (const item of items) {
+      if (!item.n) continue;
+      const sym = item.n.toUpperCase();
+      if (item.s === 'error') {
+        invalidQuoteSymbols.set(sym, ts + INVALID_SYMBOL_CACHE_MS);
+        continue;
+      }
       const v = item.v || {};
       const cmd = (v['cmd'] as Record<string, unknown> | undefined) || {};
       const lp = Number(v['lp'] ?? cmd['c'] ?? 0);
       if (!Number.isFinite(lp) || lp <= 0) continue;
 
-      const sym = item.n.toUpperCase();
       const open = Number(v['open_price'] ?? cmd['o'] ?? lp) || lp;
       const high = Number(v['high_price'] ?? cmd['h'] ?? lp) || lp;
       const low = Number(v['low_price'] ?? cmd['l'] ?? lp) || lp;
@@ -1079,7 +1360,7 @@ export async function fetchFyersLiveQuotes(
         vwap: atp > 0 ? atp : lp,
         bid: bidRaw > 0 ? bidRaw : lp,
         ask: askRaw > 0 ? askRaw : lp,
-        timestamp: now,
+        timestamp: ts,
         feedSource: 'FYERS_LIVE',
       };
       if (Number.isFinite(oiRaw) && oiRaw > 0) {
@@ -1087,7 +1368,56 @@ export async function fetchFyersLiveQuotes(
       }
       result.set(sym, patch);
     }
+  };
+
+  let lastFatalError: string | null = null;
+
+  const fetchBatchWithIsolation = async (batchSyms: string[], depth = 0): Promise<void> => {
+    if (batchSyms.length === 0) return;
+    const res = await fyersFetch<{
+      d?: Array<{ n?: string; s?: string; v?: Record<string, unknown> }>;
+    }>(userId, `${FYERS_DATA_BASE}/quotes?symbols=${encodeURIComponent(batchSyms.join(','))}`, {
+      timeoutMs: 5000,
+    });
+
+    if (res.ok && Array.isArray(res.data.d)) {
+      ingestFyersQuoteItems(res.data.d);
+      return;
+    }
+
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 429) {
+        lastFatalError = res.error;
+        return;
+      }
+      // If Fyers rejects a multi-symbol batch because of one bad/expired symbol, bisect down to single symbols to isolate it
+      if (batchSyms.length > 1 && depth < 6) {
+        const mid = Math.ceil(batchSyms.length / 2);
+        await fetchBatchWithIsolation(batchSyms.slice(0, mid), depth + 1);
+        await fetchBatchWithIsolation(batchSyms.slice(mid), depth + 1);
+        return;
+      }
+      if (batchSyms.length === 1) {
+        invalidQuoteSymbols.set(batchSyms[0], Date.now() + INVALID_SYMBOL_CACHE_MS);
+      }
+      lastFatalError = res.error;
+    }
+  };
+
+  // Fyers /data/quotes accepts up to 50 symbols per call; chunk into max 2 batches (90 symbols)
+  const chunks: string[][] = [];
+  for (let i = 0; i < Math.min(cleaned.length, 90); i += 45) {
+    chunks.push(cleaned.slice(i, i + 45));
   }
+
+  for (const chunk of chunks) {
+    await fetchBatchWithIsolation(chunk);
+  }
+
+  if (result.size === 0 && lastFatalError) {
+    throw new Error(lastFatalError);
+  }
+
   return result;
 }
 
@@ -1720,6 +2050,9 @@ export async function fetchFyersLiveOptionChain(
 ): Promise<LiveOptionChainResult> {
   const normalizedUnderlying = underlyingName.toUpperCase();
   const cfg = UNDERLYINGS[normalizedUnderlying] ?? UNDERLYINGS['NIFTY'];
+  if (cfg.exchange === 'MCX') {
+    await ensureLiveMcxFrontMonthFutures();
+  }
   const cleanReqExpiry = requestedExpiry?.trim() || undefined;
 
   const creds = getResolvedFyersCredentials(userId);

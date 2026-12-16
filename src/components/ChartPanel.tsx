@@ -3,25 +3,23 @@ import {
   Activity,
   AlignJustify,
   BarChart2,
-  Camera,
+  Calendar,
+  Check,
   ChevronDown,
   Crosshair,
   Eye,
   EyeOff,
-  LayoutGrid,
   Lock,
   Magnet,
   Minus,
   Pencil,
   PlusCircle,
-  Redo2,
   Ruler,
   Search,
   Settings,
   Sliders,
   TrendingUp,
   Type,
-  Undo2,
   Unlock,
   ZoomIn,
 } from 'lucide-react';
@@ -51,14 +49,22 @@ import type {
 import { api } from '../lib/api.ts';
 import { formatPrice, formatShortSymbol } from '../lib/format.ts';
 
-export const CHART_INDICES: Array<{ label: string; underlying: string; symbol: string }> = [
-  { label: 'NIFTY 50', underlying: 'NIFTY', symbol: 'NSE:NIFTY50-INDEX' },
-  { label: 'BANKNIFTY', underlying: 'BANKNIFTY', symbol: 'NSE:NIFTYBANK-INDEX' },
-  { label: 'FINNIFTY', underlying: 'FINNIFTY', symbol: 'NSE:FINNIFTY-INDEX' },
-  { label: 'MIDCPNIFTY', underlying: 'MIDCPNIFTY', symbol: 'NSE:MIDCPNIFTY-INDEX' },
-  { label: 'SENSEX', underlying: 'SENSEX', symbol: 'BSE:SENSEX-INDEX' },
-  { label: 'BANKEX', underlying: 'BANKEX', symbol: 'BSE:BANKEX-INDEX' },
-  { label: 'INDIA VIX', underlying: 'INDIAVIX', symbol: 'NSE:INDIAVIX-INDEX' },
+export interface ChartIndexOption {
+  label: string;
+  underlying: string;
+  symbol: string;
+  exchange: 'NSE' | 'BSE' | 'MCX';
+}
+
+export const CHART_INDICES: ChartIndexOption[] = [
+  { label: 'NIFTY', underlying: 'NIFTY', symbol: 'NSE:NIFTY50-INDEX', exchange: 'NSE' },
+  { label: 'BANKNIFTY', underlying: 'BANKNIFTY', symbol: 'NSE:NIFTYBANK-INDEX', exchange: 'NSE' },
+  { label: 'SENSEX', underlying: 'SENSEX', symbol: 'BSE:SENSEX-INDEX', exchange: 'BSE' },
+  { label: 'BANKEX', underlying: 'BANKEX', symbol: 'BSE:BANKEX-INDEX', exchange: 'BSE' },
+  { label: 'FINNIFTY', underlying: 'FINNIFTY', symbol: 'NSE:FINNIFTY-INDEX', exchange: 'NSE' },
+  { label: 'MIDCAPNIFTY', underlying: 'MIDCPNIFTY', symbol: 'NSE:MIDCPNIFTY-INDEX', exchange: 'NSE' },
+  { label: 'CRUDE OIL', underlying: 'CRUDEOIL', symbol: 'MCX:CRUDEOIL26DECFUT', exchange: 'MCX' },
+  { label: 'NATURAL GAS', underlying: 'NATURALGAS', symbol: 'MCX:NATURALGAS26DECFUT', exchange: 'MCX' },
 ];
 
 interface ChartPanelProps {
@@ -73,9 +79,24 @@ interface ChartPanelProps {
   activeBrackets?: BracketGroup[];
   isIndexChart?: boolean;
   variant?: 'compact' | 'tradingview';
+  indexOptions?: ChartIndexOption[];
+  expiries?: string[];
+  selectedExpiry?: string;
   onChangeIndex?: (underlying: string, indexSymbol: string) => void;
+  onChangeExpiry?: (expiry: string) => void;
   onSelectSymbol?: (symbol: string) => void;
   onLoadInLadder?: () => void;
+  isInLadder?: boolean;
+  optionSide?: 'CE' | 'PE';
+  hideTopToolbar?: boolean;
+  hideDrawingRail?: boolean;
+  hideBottomBar?: boolean;
+  externalShowVwap?: boolean;
+  externalShowOverlays?: boolean;
+  reloadTrigger?: number;
+  brokerConnected?: boolean;
+  defaultProduct?: ProductType;
+  defaultLots?: number;
   onQuickChartOrder?: (params: { side: OrderSide; qty: number; product: ProductType }) => void;
 }
 
@@ -110,6 +131,10 @@ function formatIstClock(): string {
   }
 }
 
+function getIstDayKey(epochSec: number): string {
+  return new Date((epochSec + 19800) * 1000).toISOString().slice(0, 10);
+}
+
 export function ChartPanel({
   symbol,
   instrument,
@@ -122,12 +147,28 @@ export function ChartPanel({
   activeBrackets = [],
   isIndexChart = false,
   variant = 'compact',
+  indexOptions,
+  expiries = [],
+  selectedExpiry = '',
   onChangeIndex,
+  onChangeExpiry,
   onSelectSymbol,
   onLoadInLadder,
+  isInLadder = false,
+  optionSide,
+  hideTopToolbar = false,
+  hideDrawingRail = false,
+  hideBottomBar = false,
+  externalShowVwap,
+  externalShowOverlays,
+  reloadTrigger,
+  brokerConnected,
+  defaultProduct,
+  defaultLots,
   onQuickChartOrder,
 }: ChartPanelProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
@@ -135,6 +176,8 @@ export function ChartPanel({
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const customLinesRef = useRef<IPriceLine[]>([]);
   const lastBarRef = useRef<CandleBar | null>(null);
+  const quoteRef = useRef<QuoteTick | undefined>(quote);
+  quoteRef.current = quote;
 
   const [feedSource, setFeedSource] = useState<'FYERS_LIVE' | 'UPSTOX_LIVE' | 'PAPER_SIMULATED'>('FYERS_LIVE');
   const [showVwap, setShowVwap] = useState(variant === 'compact');
@@ -142,10 +185,35 @@ export function ChartPanel({
   const [loading, setLoading] = useState(false);
   const [chartError, setChartError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [searchOpen, setSearchOpen] = useState(false);
+  const [indexMenuOpen, setIndexMenuOpen] = useState(false);
+  const [expiryMenuOpen, setExpiryMenuOpen] = useState(false);
   const [tfMenuOpen, setTfMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<Instrument[]>([]);
+
+  const activeIndices = indexOptions && indexOptions.length > 0 ? indexOptions : CHART_INDICES;
+  const activeIndexOption =
+    activeIndices.find((idx) => idx.symbol === symbol) ??
+    activeIndices.find((idx) => symbol.toUpperCase().includes(idx.underlying.toUpperCase())) ??
+    activeIndices[0];
+  const activeExpiryLabel = selectedExpiry || expiries[0] || 'Expiry';
+
+  // Close open toolbar dropdowns when clicking outside
+  useEffect(() => {
+    if (!indexMenuOpen && !expiryMenuOpen && !tfMenuOpen && !searchOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
+        setIndexMenuOpen(false);
+        setExpiryMenuOpen(false);
+        setTfMenuOpen(false);
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [indexMenuOpen, expiryMenuOpen, tfMenuOpen, searchOpen]);
 
   // TradingView chrome state
   const [activeTool, setActiveTool] = useState<'cursor' | 'hline' | 'trend' | 'measure'>('cursor');
@@ -154,15 +222,49 @@ export function ChartPanel({
   const [scaleMode, setScaleMode] = useState<'normal' | 'percent' | 'log'>('normal');
   const [autoScale, setAutoScale] = useState(true);
   const [istTime, setIstTime] = useState(() => formatIstClock());
-  const [quickLots, setQuickLots] = useState(1);
-  const [quickProduct, setQuickProduct] = useState<ProductType>('MARGIN');
+  const [quickLots, setQuickLots] = useState(Math.max(1, defaultLots ?? 1));
+  const [quickProduct, setQuickProduct] = useState<ProductType>(defaultProduct ?? 'MARGIN');
+
+  useEffect(() => {
+    if (defaultLots && defaultLots >= 1) setQuickLots(defaultLots);
+  }, [defaultLots]);
+
+  useEffect(() => {
+    if (defaultProduct) setQuickProduct(defaultProduct);
+  }, [defaultProduct]);
 
   const lotSize = instrument?.lotSize ?? 75;
   const quickQty = quickLots * lotSize;
 
   useEffect(() => {
-    if (variant !== 'tradingview') return;
-    const t = window.setInterval(() => setIstTime(formatIstClock()), 1000);
+    if (typeof externalShowVwap === 'boolean') setShowVwap(externalShowVwap);
+  }, [externalShowVwap]);
+
+  useEffect(() => {
+    if (typeof externalShowOverlays === 'boolean') setShowOverlays(externalShowOverlays);
+  }, [externalShowOverlays]);
+
+  useEffect(() => {
+    if (typeof reloadTrigger === 'number' && reloadTrigger > 0) {
+      setReloadNonce((n) => n + 1);
+    }
+  }, [reloadTrigger]);
+
+  const prevBrokerConnectedRef = useRef<boolean | undefined>(brokerConnected);
+  useEffect(() => {
+    if (brokerConnected && !prevBrokerConnectedRef.current) {
+      setReloadNonce((n) => n + 1);
+    }
+    prevBrokerConnectedRef.current = brokerConnected;
+  }, [brokerConnected]);
+
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      setNowTick(Date.now());
+      if (variant === 'tradingview') {
+        setIstTime(formatIstClock());
+      }
+    }, 1000);
     return () => window.clearInterval(t);
   }, [variant]);
 
@@ -303,56 +405,89 @@ export function ChartPanel({
     });
   }, [scaleMode, autoScale]);
 
-  // Load live Fyers candles on symbol/timeframe change
+  // Load live candles on symbol/timeframe change and keep intraday bars synced periodically
   useEffect(() => {
     let active = true;
+    const applyBars = (rawBars: CandleBar[], source: 'FYERS_LIVE' | 'UPSTOX_LIVE' | 'PAPER_SIMULATED', fitViewport: boolean) => {
+      if (!active || !candleSeriesRef.current || !volumeSeriesRef.current || !vwapSeriesRef.current) {
+        return;
+      }
+      const bars = rawBars.map((b) => ({ ...b }));
+      const curQuote = quoteRef.current;
+      if (curQuote && curQuote.ltp > 0 && bars.length > 0) {
+        const last = bars[bars.length - 1];
+        if (timeframe === '1D') {
+          const quoteSec = Math.floor(curQuote.timestamp / 1000);
+          if (getIstDayKey(last.time) === getIstDayKey(quoteSec)) {
+            last.high = Math.max(last.high, curQuote.ltp);
+            last.low = Math.min(last.low, curQuote.ltp);
+            last.close = curQuote.ltp;
+          }
+        } else {
+          const bucket = getBucketSec(timeframe);
+          const curBucket = Math.floor(curQuote.timestamp / (bucket * 1000)) * bucket;
+          if (curBucket <= last.time) {
+            last.high = Math.max(last.high, curQuote.ltp);
+            last.low = Math.min(last.low, curQuote.ltp);
+            last.close = curQuote.ltp;
+          } else if (curQuote.timestamp - last.time * 1000 < 4 * 60 * 60 * 1000) {
+            bars.push({
+              time: curBucket,
+              open: last.close,
+              high: Math.max(last.close, curQuote.ltp),
+              low: Math.min(last.close, curQuote.ltp),
+              close: curQuote.ltp,
+              volume: 0,
+              vwap: curQuote.vwap > 0 ? curQuote.vwap : last.vwap,
+            });
+          }
+        }
+      }
+
+      setFeedSource(source);
+      setChartError(null);
+      lastBarRef.current = bars[bars.length - 1] ?? null;
+
+      candleSeriesRef.current.setData(
+        bars.map((b) => ({
+          time: b.time as UTCTimestamp,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+        })),
+      );
+      volumeSeriesRef.current.setData(
+        variant === 'tradingview'
+          ? []
+          : bars.map((b) => ({
+              time: b.time as UTCTimestamp,
+              value: b.volume,
+              color: b.close >= b.open ? 'rgba(22, 163, 74, 0.35)' : 'rgba(239, 68, 68, 0.35)',
+            })),
+      );
+      vwapSeriesRef.current.setData(
+        showVwap
+          ? bars
+              .filter((b) => b.vwap !== undefined)
+              .map((b) => ({ time: b.time as UTCTimestamp, value: b.vwap! }))
+          : [],
+      );
+      if (fitViewport) {
+        chartRef.current?.timeScale().fitContent();
+      }
+    };
+
     setLoading(true);
     setChartError(null);
     api
       .getCandles(symbol, timeframe)
       .then((res) => {
-        if (
-          !active ||
-          !candleSeriesRef.current ||
-          !volumeSeriesRef.current ||
-          !vwapSeriesRef.current
-        ) {
-          return;
-        }
         const bars = Array.isArray(res?.candles) ? res.candles : [];
         if (bars.length === 0) {
-          throw new Error(`No live Fyers candles returned for ${formatShortSymbol(symbol)}.`);
+          throw new Error(`No live candles returned for ${formatShortSymbol(symbol)}.`);
         }
-        setFeedSource(res.feedSource);
-        setChartError(null);
-        lastBarRef.current = bars[bars.length - 1] ?? null;
-
-        candleSeriesRef.current.setData(
-          bars.map((b) => ({
-            time: b.time as UTCTimestamp,
-            open: b.open,
-            high: b.high,
-            low: b.low,
-            close: b.close,
-          })),
-        );
-        volumeSeriesRef.current.setData(
-          variant === 'tradingview'
-            ? []
-            : bars.map((b) => ({
-                time: b.time as UTCTimestamp,
-                value: b.volume,
-                color: b.close >= b.open ? 'rgba(22, 163, 74, 0.35)' : 'rgba(239, 68, 68, 0.35)',
-              })),
-        );
-        vwapSeriesRef.current.setData(
-          showVwap
-            ? bars
-                .filter((b) => b.vwap !== undefined)
-                .map((b) => ({ time: b.time as UTCTimestamp, value: b.vwap! }))
-            : [],
-        );
-        chartRef.current?.timeScale().fitContent();
+        applyBars(bars, res.feedSource, true);
       })
       .catch((err) => {
         if (!active) return;
@@ -361,43 +496,82 @@ export function ChartPanel({
         volumeSeriesRef.current?.setData([]);
         vwapSeriesRef.current?.setData([]);
         setChartError(
-          err instanceof Error ? err.message : 'Unable to load live Fyers chart history.',
+          err instanceof Error ? err.message : 'Unable to load live chart history.',
         );
       })
       .finally(() => {
         if (active) setLoading(false);
       });
 
+    // Silently refresh exchange intraday OHLCV/VWAP every 45s while connected
+    const resyncTimer =
+      timeframe !== '1D' && brokerConnected !== false
+        ? window.setInterval(() => {
+            api
+              .getCandles(symbol, timeframe)
+              .then((res) => {
+                if (active && Array.isArray(res?.candles) && res.candles.length > 0) {
+                  applyBars(res.candles, res.feedSource, false);
+                }
+              })
+              .catch(() => {});
+          }, 45_000)
+        : null;
+
     return () => {
       active = false;
+      if (resyncTimer !== null) window.clearInterval(resyncTimer);
     };
-  }, [symbol, timeframe, showVwap, variant, reloadNonce]);
+  }, [symbol, timeframe, showVwap, variant, reloadNonce, brokerConnected]);
 
   // Live tick candle updates
   useEffect(() => {
-    if (!quote || !candleSeriesRef.current || !lastBarRef.current) return;
-    const bucket = getBucketSec(timeframe);
-    const curBucket = Math.floor(quote.timestamp / (bucket * 1000)) * bucket;
+    if (!quote || !(quote.ltp > 0) || !candleSeriesRef.current || !lastBarRef.current) return;
     const prev = lastBarRef.current;
 
     let nextBar: CandleBar;
-    if (curBucket <= prev.time) {
-      nextBar = {
-        ...prev,
-        high: Math.max(prev.high, quote.ltp),
-        low: Math.min(prev.low, quote.ltp),
-        close: quote.ltp,
-      };
+    if (timeframe === '1D') {
+      const quoteSec = Math.floor(quote.timestamp / 1000);
+      if (getIstDayKey(quoteSec) === getIstDayKey(prev.time) || quoteSec <= prev.time) {
+        nextBar = {
+          ...prev,
+          high: Math.max(prev.high, quote.ltp),
+          low: Math.min(prev.low, quote.ltp),
+          close: quote.ltp,
+        };
+      } else {
+        const curBucket = Math.floor(quote.timestamp / (86400 * 1000)) * 86400;
+        nextBar = {
+          time: curBucket > prev.time ? curBucket : prev.time + 86400,
+          open: prev.close,
+          high: Math.max(prev.close, quote.ltp),
+          low: Math.min(prev.close, quote.ltp),
+          close: quote.ltp,
+          volume: 0,
+          vwap: quote.vwap,
+        };
+      }
     } else {
-      nextBar = {
-        time: curBucket,
-        open: prev.close,
-        high: Math.max(prev.close, quote.ltp),
-        low: Math.min(prev.close, quote.ltp),
-        close: quote.ltp,
-        volume: 0,
-        vwap: quote.vwap,
-      };
+      const bucket = getBucketSec(timeframe);
+      const curBucket = Math.floor(quote.timestamp / (bucket * 1000)) * bucket;
+      if (curBucket <= prev.time) {
+        nextBar = {
+          ...prev,
+          high: Math.max(prev.high, quote.ltp),
+          low: Math.min(prev.low, quote.ltp),
+          close: quote.ltp,
+        };
+      } else {
+        nextBar = {
+          time: curBucket,
+          open: prev.close,
+          high: Math.max(prev.close, quote.ltp),
+          low: Math.min(prev.close, quote.ltp),
+          close: quote.ltp,
+          volume: 0,
+          vwap: quote.vwap,
+        };
+      }
     }
 
     lastBarRef.current = nextBar;
@@ -516,95 +690,206 @@ export function ChartPanel({
   const tfShort = timeframe === '1D' ? 'D' : timeframe.replace('m', '');
   const displayTitle = instrument ? instrument.displayName : formatShortSymbol(symbol);
   const isUp = (quote?.change ?? 0) >= 0;
+  const isQuoteLive = Boolean(quote && quote.ltp > 0 && nowTick - quote.timestamp < 15_000);
+  const statusLabel = chartError || brokerConnected === false
+    ? '● Offline'
+    : isQuoteLive
+      ? '● Live'
+      : '● Syncing';
+  const statusClass = chartError || brokerConnected === false
+    ? 'text-rose-500'
+    : isQuoteLive
+      ? 'text-emerald-500'
+      : 'text-amber-400';
 
   // =========================================================================
   // TRADINGVIEW-STYLE OPTIONX SCALPER CHART VARIANT
   // =========================================================================
   if (variant === 'tradingview') {
     return (
-      <div className="h-full flex flex-col ox-surface min-h-0 relative select-none">
-        {/* Top TradingView Toolbar */}
-        <div className="h-8 px-2 border-b ox-border ox-surface flex items-center justify-between gap-1 shrink-0 text-[11px]">
-          <div className="flex items-center gap-1 min-w-0">
-            {/* Compare / Switch Index or Symbol (+) */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchOpen((v) => !v);
-                  setTfMenuOpen(false);
-                  setSearchQuery('');
-                  setSearchResults([]);
-                }}
-                title="Switch Index or Search Symbol"
-                className="p-1 rounded ox-muted hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <PlusCircle className="w-3.5 h-3.5" />
-              </button>
-              {searchOpen && (
-                <div className="absolute left-0 top-7 w-60 rounded-md border ox-border ox-surface shadow-xl z-50 p-2 space-y-1.5">
-                  <div className="text-[10px] font-semibold ox-muted">Switch Index / Symbol</div>
-                  <input
-                    type="text"
-                    autoFocus
-                    value={searchQuery}
-                    onChange={(e) => handleSymbolSearch(e.target.value)}
-                    placeholder="Search NIFTY, BANKNIFTY, SENSEX..."
-                    className="w-full px-2 py-1 text-[11px] rounded border ox-input focus:outline-none focus:border-indigo-500"
-                  />
-                  {!searchQuery.trim() && (
-                    <div className="flex flex-wrap gap-1 pt-0.5">
-                      {CHART_INDICES.map((idx) => (
-                        <button
-                          key={idx.symbol}
-                          type="button"
-                          onClick={() => {
-                            if (onChangeIndex) onChangeIndex(idx.underlying, idx.symbol);
-                            else onSelectSymbol?.(idx.symbol);
-                            setSearchOpen(false);
-                          }}
-                          className={`px-2 py-0.5 rounded border text-[10px] font-semibold cursor-pointer ${
-                            symbol === idx.symbol
-                              ? 'bg-indigo-600 border-indigo-600 text-white'
-                              : 'ox-border ox-surface-alt ox-text hover:border-indigo-500'
-                          }`}
-                        >
-                          {idx.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {searchResults.length > 0 && (
-                    <div className="max-h-44 overflow-y-auto divide-y divide-slate-200/50 dark:divide-slate-800">
-                      {searchResults.map((inst) => (
-                        <button
-                          key={inst.symbol}
-                          type="button"
-                          onClick={() => {
-                            if (inst.instrumentType === 'INDEX' && onChangeIndex) {
-                              const found = CHART_INDICES.find((i) => i.symbol === inst.symbol);
-                              if (found) onChangeIndex(found.underlying, found.symbol);
-                              else onSelectSymbol?.(inst.symbol);
-                            } else {
-                              onSelectSymbol?.(inst.symbol);
-                            }
-                            setSearchOpen(false);
-                          }}
-                          className="w-full px-1.5 py-1 text-left hover:bg-indigo-500/10 cursor-pointer"
-                        >
-                          <div className="text-[11px] font-semibold ox-text truncate">
-                            {inst.displayName}
-                          </div>
-                          <div className="text-[9px] font-mono ox-muted">
-                            {inst.exchange}:{inst.segment}
-                          </div>
-                        </button>
-                      ))}
+      <div
+        className={`h-full flex flex-col min-h-0 relative select-none ${
+          theme === 'dark' ? 'bg-[#0B1019] text-slate-200' : 'ox-surface'
+        }`}
+      >
+        {/* Top TradingView Toolbar (flex-wrap prevents any overlap on narrow scalper columns) */}
+        {!hideTopToolbar && (
+        <div
+          ref={toolbarRef}
+          className="min-h-8 px-1.5 py-1 border-b ox-border ox-surface flex flex-wrap items-center justify-between gap-1 shrink-0 text-[11px]"
+        >
+          <div className="flex items-center gap-1 shrink-0">
+            {isIndexChart ? (
+              <>
+                {/* One-click Index Dropdown Menu (ONLY the 8 allowed indices/commodities, no manual search) */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-label="Select Index"
+                    onClick={() => {
+                      setIndexMenuOpen((v) => !v);
+                      setExpiryMenuOpen(false);
+                      setTfMenuOpen(false);
+                    }}
+                    className="px-1.5 py-0.5 rounded border border-indigo-200 dark:border-indigo-700/70 bg-indigo-50/70 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 font-bold text-[10px] hover:border-indigo-500 flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <span>{activeIndexOption.label}</span>
+                    <ChevronDown className="w-3 h-3 opacity-75 shrink-0" />
+                  </button>
+                  {indexMenuOpen && (
+                    <div className="absolute left-0 top-7 w-48 rounded-md border ox-border ox-surface shadow-xl z-50 py-1">
+                      <div className="px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider ox-muted border-b ox-border">
+                        Select Index / Commodity
+                      </div>
+                      {activeIndices.map((idx) => {
+                        const isSelected = idx.underlying === activeIndexOption.underlying;
+                        return (
+                          <button
+                            key={idx.underlying}
+                            type="button"
+                            onClick={() => {
+                              if (onChangeIndex) onChangeIndex(idx.underlying, idx.symbol);
+                              else onSelectSymbol?.(idx.symbol);
+                              setIndexMenuOpen(false);
+                            }}
+                            className={`w-full px-2.5 py-1.5 text-left text-[11px] flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-indigo-600 text-white font-semibold'
+                                : 'ox-text hover:bg-indigo-500/10'
+                            }`}
+                          >
+                            <span className="flex items-center gap-1.5 truncate">
+                              {isSelected ? (
+                                <Check className="w-3 h-3 shrink-0" />
+                              ) : (
+                                <span className="w-3 h-3 shrink-0" />
+                              )}
+                              <span className="truncate">{idx.label}</span>
+                            </span>
+                            <span
+                              className={`text-[9px] font-mono px-1 py-0.2 rounded shrink-0 ${
+                                isSelected
+                                  ? 'bg-white/20 text-white'
+                                  : idx.exchange === 'MCX'
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                                    : idx.exchange === 'BSE'
+                                      ? 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300'
+                                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                              }`}
+                            >
+                              {idx.exchange}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
-              )}
-            </div>
+
+                {/* One-click Expiry Date Selector */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-label="Select Expiry Date"
+                    onClick={() => {
+                      setExpiryMenuOpen((v) => !v);
+                      setIndexMenuOpen(false);
+                      setTfMenuOpen(false);
+                    }}
+                    title="Select Option Expiry Date"
+                    className="px-1.5 py-0.5 rounded border ox-border ox-surface-alt ox-text font-mono text-[10px] font-semibold hover:border-indigo-500 flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Calendar className="w-3 h-3 text-indigo-500 shrink-0" />
+                    <span>{activeExpiryLabel}</span>
+                    <ChevronDown className="w-3 h-3 ox-muted shrink-0" />
+                  </button>
+                  {expiryMenuOpen && (
+                    <div className="absolute left-0 top-7 w-40 rounded-md border ox-border ox-surface shadow-xl z-50 py-1 max-h-56 overflow-y-auto">
+                      <div className="px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider ox-muted border-b ox-border">
+                        Expiry Date
+                      </div>
+                      {expiries.length === 0 ? (
+                        <div className="px-2.5 py-2 text-[10px] ox-muted">Loading expiries...</div>
+                      ) : (
+                        expiries.map((exp) => {
+                          const isSelected = exp === activeExpiryLabel;
+                          return (
+                            <button
+                              key={exp}
+                              type="button"
+                              onClick={() => {
+                                onChangeExpiry?.(exp);
+                                setExpiryMenuOpen(false);
+                              }}
+                              className={`w-full px-2.5 py-1.5 text-left text-[10px] font-mono flex items-center justify-between cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-indigo-600 text-white font-semibold'
+                                  : 'ox-text hover:bg-indigo-500/10'
+                              }`}
+                            >
+                              <span>{exp}</span>
+                              {isSelected && <Check className="w-3 h-3 shrink-0" />}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              /* Compare / Search Symbol (+) for non-index option charts */
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchOpen((v) => !v);
+                    setTfMenuOpen(false);
+                    setSearchQuery('');
+                    setSearchResults([]);
+                  }}
+                  title="Search Option Contract"
+                  className="p-0.5 rounded ox-muted hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <PlusCircle className="w-3.5 h-3.5" />
+                </button>
+                {searchOpen && (
+                  <div className="absolute left-0 top-7 w-60 rounded-md border ox-border ox-surface shadow-xl z-50 p-2 space-y-1.5">
+                    <div className="text-[10px] font-semibold ox-muted">Switch Contract</div>
+                    <input
+                      type="text"
+                      autoFocus
+                      value={searchQuery}
+                      onChange={(e) => handleSymbolSearch(e.target.value)}
+                      placeholder="Search option strike..."
+                      className="w-full px-2 py-1 text-[11px] rounded border ox-input focus:outline-none focus:border-indigo-500"
+                    />
+                    {searchResults.length > 0 && (
+                      <div className="max-h-44 overflow-y-auto divide-y divide-slate-200/50 dark:divide-slate-800">
+                        {searchResults.map((inst) => (
+                          <button
+                            key={inst.symbol}
+                            type="button"
+                            onClick={() => {
+                              onSelectSymbol?.(inst.symbol);
+                              setSearchOpen(false);
+                            }}
+                            className="w-full px-1.5 py-1 text-left hover:bg-indigo-500/10 cursor-pointer"
+                          >
+                            <div className="text-[11px] font-semibold ox-text truncate">
+                              {inst.displayName}
+                            </div>
+                            <div className="text-[9px] font-mono ox-muted">
+                              {inst.exchange}:{inst.segment}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Timeframe Selector (1m ⌄) */}
             <div className="relative">
@@ -613,11 +898,13 @@ export function ChartPanel({
                 onClick={() => {
                   setTfMenuOpen((v) => !v);
                   setSearchOpen(false);
+                  setIndexMenuOpen(false);
+                  setExpiryMenuOpen(false);
                 }}
-                className="px-1.5 py-0.5 rounded font-semibold ox-text hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-0.5 cursor-pointer"
+                className="px-1 py-0.5 rounded font-semibold ox-text hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
               >
                 <span>{timeframe}</span>
-                <ChevronDown className="w-3 h-3 ox-muted" />
+                <ChevronDown className="w-3 h-3 ox-muted shrink-0" />
               </button>
               {tfMenuOpen && (
                 <div className="absolute left-0 top-7 w-20 rounded border ox-border ox-surface shadow-lg z-50 py-1">
@@ -642,24 +929,12 @@ export function ChartPanel({
               )}
             </div>
 
-            <span className="h-3.5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
-
-            {/* Candles Icon */}
-            <button
-              type="button"
-              onClick={() => chartRef.current?.timeScale().fitContent()}
-              title="Fit Candles"
-              className="p-1 rounded ox-muted hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-            >
-              <BarChart2 className="w-3.5 h-3.5" />
-            </button>
-
             {/* fx Indicators (VWAP toggle) */}
             <button
               type="button"
               onClick={() => setShowVwap((v) => !v)}
               title="Toggle VWAP Indicator"
-              className={`px-1.5 py-0.5 rounded font-serif italic text-xs font-semibold cursor-pointer ${
+              className={`px-1 py-0.5 rounded font-serif italic text-[11px] font-semibold cursor-pointer ${
                 showVwap
                   ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300'
                   : 'ox-muted hover:text-indigo-600'
@@ -667,100 +942,58 @@ export function ChartPanel({
             >
               fx
             </button>
-
-            {/* Grid / Fit */}
-            <button
-              type="button"
-              onClick={() => chartRef.current?.timeScale().fitContent()}
-              title="Reset Chart View"
-              className="p-1 rounded ox-muted hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer hidden sm:inline-flex"
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-            </button>
-
-            {/* Index Quick Selector on Spot Chart */}
-            {isIndexChart && onChangeIndex && (
-              <>
-                <span className="h-3.5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
-                <select
-                  aria-label="Switch index"
-                  value={
-                    CHART_INDICES.some((i) => i.symbol === symbol)
-                      ? symbol
-                      : 'NSE:NIFTY50-INDEX'
-                  }
-                  onChange={(e) => {
-                    const found = CHART_INDICES.find((i) => i.symbol === e.target.value);
-                    if (found) onChangeIndex(found.underlying, found.symbol);
-                  }}
-                  className="px-1.5 py-0.5 text-[10px] font-semibold rounded border ox-input focus:outline-none focus:border-indigo-500 cursor-pointer"
-                >
-                  {CHART_INDICES.map((idx) => (
-                    <option key={idx.symbol} value={idx.symbol}>
-                      {idx.label}
-                    </option>
-                  ))}
-                </select>
-              </>
-            )}
           </div>
 
-          {/* Right Toolbar: Spot has Undo/Redo/Save/Settings; Option CE/PE Charts have OptionX Ladder + Eye + Qty + NRML */}
+          {/* Right Toolbar: Compact non-overlapping actions */}
           {isIndexChart ? (
-            <div className="flex items-center gap-1 shrink-0 ox-muted">
-              <button
-                type="button"
-                onClick={handleClearLastDrawing}
-                title="Undo last horizontal level"
-                className="p-1 rounded hover:text-indigo-600 cursor-pointer hidden xl:inline-flex"
-              >
-                <Undo2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={handleAddHorizontalLevel}
-                title="Add horizontal level at LTP"
-                className="p-1 rounded hover:text-indigo-600 cursor-pointer hidden xl:inline-flex"
-              >
-                <Redo2 className="w-3.5 h-3.5" />
-              </button>
+            <div className="flex items-center gap-0.5 shrink-0 ox-muted">
               <button
                 type="button"
                 onClick={() => chartRef.current?.timeScale().fitContent()}
-                title="Fit chart layout"
-                className="px-1.5 py-0.5 text-[11px] font-medium ox-text hover:bg-slate-100 dark:hover:bg-slate-800 rounded hidden xl:inline-flex items-center gap-0.5 cursor-pointer"
+                title="Fit Candles"
+                className="p-1 rounded hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
-                <span>Save</span>
-                <ChevronDown className="w-3 h-3 ox-muted" />
+                <BarChart2 className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
                 onClick={() => setShowOverlays((v) => !v)}
                 title="Toggle Chart Overlays"
-                className="p-1 rounded hover:text-indigo-600 cursor-pointer"
+                className="p-1 rounded hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
                 <Settings className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => chartRef.current?.timeScale().fitContent()}
-                title="Snap to latest"
-                className="p-1 rounded hover:text-indigo-600 cursor-pointer hidden sm:inline-flex"
-              >
-                <Camera className="w-3.5 h-3.5" />
               </button>
             </div>
           ) : (
             <div className="flex items-center gap-1 shrink-0">
-              {/* Load into Price Ladder button */}
+              {/* Load into Price Ladder button (symmetric for Call & Put strike charts) */}
               {onLoadInLadder && (
                 <button
                   type="button"
                   onClick={onLoadInLadder}
-                  title="Load this option strike into the Price Ladder"
-                  className="p-1 rounded border ox-border ox-surface-alt ox-muted hover:text-indigo-600 hover:border-indigo-400 cursor-pointer"
+                  title={
+                    optionSide === 'CE'
+                      ? isInLadder
+                        ? 'Call option is active in Price Ladder — click to refresh'
+                        : 'Click to load Call option in Price Ladder'
+                      : optionSide === 'PE'
+                        ? isInLadder
+                          ? 'Put option is active in Price Ladder — click to refresh'
+                          : 'Click to load Put option in Price Ladder'
+                        : isInLadder
+                          ? 'Active in Price Ladder — click to refresh'
+                          : 'Click to load option in Price Ladder'
+                  }
+                  className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                    isInLadder
+                      ? optionSide === 'PE'
+                        ? 'border-rose-300 bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:border-rose-500/40 dark:text-rose-300'
+                        : 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-300'
+                      : 'ox-border ox-surface-alt ox-text hover:text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50/60 dark:hover:bg-indigo-500/10'
+                  }`}
                 >
-                  <AlignJustify className="w-3.5 h-3.5" />
+                  <AlignJustify className="w-3 h-3 shrink-0" />
+                  <span>{isInLadder ? 'In Ladder' : 'Ladder'}</span>
                 </button>
               )}
 
@@ -769,26 +1002,26 @@ export function ChartPanel({
                 type="button"
                 onClick={() => setShowOverlays((v) => !v)}
                 title="Show / hide position and order lines"
-                className={`p-1 rounded border cursor-pointer ${
+                className={`p-0.5 rounded border cursor-pointer ${
                   showOverlays
                     ? 'border-amber-300 bg-amber-50 text-amber-600 dark:bg-amber-500/15 dark:border-amber-500/40 dark:text-amber-400'
                     : 'ox-border ox-muted'
                 }`}
               >
-                {showOverlays ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                {showOverlays ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
               </button>
 
-              {/* Quick Qty selector pill matching "Qty: 65 qty" */}
+              {/* Quick Qty selector */}
               <button
                 type="button"
                 onClick={() => setQuickLots((prev) => (prev >= 10 ? 1 : prev + 1))}
                 title="Click to cycle lots for chart quick order"
                 className="px-1.5 py-0.5 rounded border ox-border ox-surface-alt text-[10px] font-mono ox-text hover:border-indigo-500 cursor-pointer whitespace-nowrap"
               >
-                Qty: {quickQty} qty
+                Qty: {quickQty}
               </button>
 
-              {/* NRML / MIS toggle matching "<> NRML" */}
+              {/* NRML / MIS toggle */}
               <button
                 type="button"
                 onClick={() =>
@@ -797,12 +1030,12 @@ export function ChartPanel({
                 title="Toggle NRML / MIS product for chart orders"
                 className="px-1.5 py-0.5 rounded border ox-border ox-surface-alt text-[10px] font-semibold ox-muted hover:text-indigo-600 cursor-pointer whitespace-nowrap"
               >
-                &lt;&gt; {quickProduct === 'MARGIN' ? 'NRML' : 'MIS'}
+                {quickProduct === 'MARGIN' ? 'NRML' : 'MIS'}
               </button>
 
-              {/* Quick Buy / Sell micro buttons when handler provided */}
+              {/* Quick Buy / Sell micro buttons */}
               {onQuickChartOrder && (
-                <div className="hidden xl:flex items-center gap-0.5">
+                <div className="flex items-center gap-0.5">
                   <button
                     type="button"
                     onClick={() =>
@@ -828,10 +1061,12 @@ export function ChartPanel({
             </div>
           )}
         </div>
+        )}
 
         {/* Body: Left TradingView Vertical Drawing Rail + Main Candle Canvas */}
         <div className="flex-1 flex min-h-0">
           {/* Left Drawing Toolbar */}
+          {!hideDrawingRail && (
           <div className="w-8 shrink-0 border-r ox-border ox-surface flex flex-col items-center py-1.5 gap-2 text-slate-500 dark:text-slate-400 overflow-y-auto">
             <button
               type="button"
@@ -962,6 +1197,7 @@ export function ChartPanel({
               <Minus className="w-3.5 h-3.5" />
             </button>
           </div>
+          )}
 
           {/* Chart Canvas + Top-Left TradingView OHLC Legend */}
           <div className="flex-1 relative min-h-0">
@@ -969,36 +1205,40 @@ export function ChartPanel({
 
             {/* Top-Left TradingView OHLC Overlay */}
             <div className="absolute top-1.5 left-2 z-10 pointer-events-none select-none max-w-[92%]">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold ox-text leading-tight truncate">
+              <div
+                className={`flex items-center gap-1.5 text-[11px] font-semibold leading-tight truncate ${
+                  theme === 'dark' ? 'text-slate-100' : 'ox-text'
+                }`}
+              >
                 <span>
                   {displayTitle} · {tfShort}
                 </span>
-                <span className="text-[9px] font-mono text-emerald-600 dark:text-emerald-400">
-                  {chartError ? '● Offline' : feedSource === 'FYERS_LIVE' ? '● Live' : '● Live'}
+                <span className={`text-[9px] font-mono ${statusClass}`}>
+                  {statusLabel}
                 </span>
               </div>
               {quote && (
                 <div className="flex flex-wrap items-center gap-x-2 text-[10px] font-mono tabular-nums mt-0.5">
                   <span>
-                    <span className="ox-muted">O</span>
+                    <span className={theme === 'dark' ? 'text-slate-400' : 'ox-muted'}>O</span>
                     <span className={isUp ? 'text-[#089981]' : 'text-[#F23645]'}>
                       {formatPrice(quote.open)}
                     </span>
                   </span>
                   <span>
-                    <span className="ox-muted">H</span>
+                    <span className={theme === 'dark' ? 'text-slate-400' : 'ox-muted'}>H</span>
                     <span className={isUp ? 'text-[#089981]' : 'text-[#F23645]'}>
                       {formatPrice(quote.high)}
                     </span>
                   </span>
                   <span>
-                    <span className="ox-muted">L</span>
+                    <span className={theme === 'dark' ? 'text-slate-400' : 'ox-muted'}>L</span>
                     <span className={isUp ? 'text-[#089981]' : 'text-[#F23645]'}>
                       {formatPrice(quote.low)}
                     </span>
                   </span>
                   <span>
-                    <span className="ox-muted">C</span>
+                    <span className={theme === 'dark' ? 'text-slate-400' : 'ox-muted'}>C</span>
                     <span className={isUp ? 'text-[#089981]' : 'text-[#F23645]'}>
                       {formatPrice(quote.ltp)}
                     </span>
@@ -1037,6 +1277,7 @@ export function ChartPanel({
         </div>
 
         {/* Bottom TradingView Status Footer: Date Range | HH:MM:SS (UTC+5:30) | % log auto */}
+        {!hideBottomBar && (
         <div className="h-6 px-2.5 border-t ox-border ox-surface flex items-center justify-between text-[10px] ox-muted shrink-0">
           <button
             type="button"
@@ -1082,6 +1323,7 @@ export function ChartPanel({
             </button>
           </div>
         </div>
+        )}
       </div>
     );
   }
@@ -1091,109 +1333,178 @@ export function ChartPanel({
   // =========================================================================
   return (
     <div className="h-full flex flex-col ox-surface min-h-0 relative">
-      {/* Compact OptionX Chart Header with Index Switcher & Symbol Search */}
-      <div className="px-2 py-1 border-b ox-border ox-surface-alt flex items-center justify-between gap-2 shrink-0">
+      {/* Compact OptionX Chart Header with One-Click Index & Expiry Selector */}
+      <div
+        ref={toolbarRef}
+        className="px-2 py-1 border-b ox-border ox-surface-alt flex items-center justify-between gap-2 shrink-0"
+      >
         <div className="flex items-center gap-1.5 min-w-0">
           {isIndexChart && onChangeIndex ? (
-            <select
-              aria-label="Select chart index"
-              value={
-                CHART_INDICES.some((idx) => idx.symbol === symbol)
-                  ? symbol
-                  : 'NSE:NIFTY50-INDEX'
-              }
-              onChange={(e) => {
-                const chosen = CHART_INDICES.find((idx) => idx.symbol === e.target.value);
-                if (chosen) onChangeIndex(chosen.underlying, chosen.symbol);
-              }}
-              className="px-1.5 py-0.5 text-[11px] font-bold rounded border ox-input focus:outline-none focus:border-indigo-500 cursor-pointer"
-            >
-              {CHART_INDICES.map((idx) => (
-                <option key={idx.symbol} value={idx.symbol}>
-                  {idx.label}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span className="text-[11px] font-bold ox-text truncate">{displayTitle}</span>
-          )}
-
-          {onSelectSymbol && (
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchOpen((v) => !v);
-                  setSearchQuery('');
-                  setSearchResults([]);
-                }}
-                title="Change chart symbol or index"
-                className="p-0.5 rounded ox-muted hover:text-indigo-500 cursor-pointer"
-              >
-                <Search className="w-3 h-3" />
-              </button>
-              {searchOpen && (
-                <div className="absolute left-0 top-6 w-56 rounded border ox-border ox-surface shadow-xl z-40 p-1.5 space-y-1">
-                  <input
-                    type="text"
-                    autoFocus
-                    value={searchQuery}
-                    onChange={(e) => handleSymbolSearch(e.target.value)}
-                    placeholder="Search index, strike, stock..."
-                    className="w-full px-2 py-1 text-[11px] rounded border ox-input focus:outline-none focus:border-indigo-500"
-                  />
-                  {!searchQuery.trim() && (
-                    <div className="flex flex-wrap gap-1 pt-0.5">
-                      {CHART_INDICES.map((idx) => (
-                        <button
-                          key={idx.symbol}
-                          type="button"
-                          onClick={() => {
-                            if (onChangeIndex) {
-                              onChangeIndex(idx.underlying, idx.symbol);
-                            } else {
-                              onSelectSymbol(idx.symbol);
-                            }
-                            setSearchOpen(false);
-                          }}
-                          className="px-1.5 py-0.5 rounded border ox-border ox-surface-alt hover:border-indigo-500 text-[10px] font-semibold ox-text cursor-pointer"
-                        >
-                          {idx.label}
-                        </button>
-                      ))}
+            <>
+              <div className="relative">
+                <button
+                  type="button"
+                  aria-label="Select chart index"
+                  onClick={() => {
+                    setIndexMenuOpen((v) => !v);
+                    setExpiryMenuOpen(false);
+                  }}
+                  className="px-2 py-0.5 text-[11px] font-bold rounded border border-indigo-200 dark:border-indigo-700/70 bg-indigo-50/70 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 hover:border-indigo-500 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <span>{activeIndexOption.label}</span>
+                  <ChevronDown className="w-3 h-3 opacity-75" />
+                </button>
+                {indexMenuOpen && (
+                  <div className="absolute left-0 top-7 w-48 rounded-md border ox-border ox-surface shadow-xl z-50 py-1">
+                    <div className="px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider ox-muted border-b ox-border">
+                      Select Index / Commodity
                     </div>
-                  )}
-                  {searchResults.length > 0 && (
-                    <div className="max-h-44 overflow-y-auto divide-y divide-slate-200/40 dark:divide-slate-800">
-                      {searchResults.map((inst) => (
+                    {activeIndices.map((idx) => {
+                      const isSelected = idx.underlying === activeIndexOption.underlying;
+                      return (
                         <button
-                          key={inst.symbol}
+                          key={idx.underlying}
                           type="button"
                           onClick={() => {
-                            if (inst.instrumentType === 'INDEX' && onChangeIndex) {
-                              const found = CHART_INDICES.find((i) => i.symbol === inst.symbol);
-                              if (found) onChangeIndex(found.underlying, found.symbol);
-                              else onSelectSymbol(inst.symbol);
-                            } else {
-                              onSelectSymbol(inst.symbol);
-                            }
-                            setSearchOpen(false);
+                            onChangeIndex(idx.underlying, idx.symbol);
+                            setIndexMenuOpen(false);
                           }}
-                          className="w-full px-1.5 py-1 text-left hover:bg-indigo-500/10 cursor-pointer"
+                          className={`w-full px-2.5 py-1.5 text-left text-[11px] flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-indigo-600 text-white font-semibold'
+                              : 'ox-text hover:bg-indigo-500/10'
+                          }`}
                         >
-                          <div className="text-[11px] font-semibold ox-text truncate">
-                            {inst.displayName}
-                          </div>
-                          <div className="text-[9px] font-mono ox-muted">
-                            {inst.exchange}:{inst.segment}
-                          </div>
+                          <span className="flex items-center gap-1.5 truncate">
+                            {isSelected ? (
+                              <Check className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <span className="w-3 h-3 shrink-0" />
+                            )}
+                            <span className="truncate">{idx.label}</span>
+                          </span>
+                          <span
+                            className={`text-[9px] font-mono px-1 rounded shrink-0 ${
+                              isSelected
+                                ? 'bg-white/20 text-white'
+                                : idx.exchange === 'MCX'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                                  : idx.exchange === 'BSE'
+                                    ? 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300'
+                                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                            }`}
+                          >
+                            {idx.exchange}
+                          </span>
                         </button>
-                      ))}
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  aria-label="Select expiry date"
+                  onClick={() => {
+                    setExpiryMenuOpen((v) => !v);
+                    setIndexMenuOpen(false);
+                  }}
+                  className="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border ox-border ox-surface ox-text hover:border-indigo-500 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <Calendar className="w-3 h-3 text-indigo-500 shrink-0" />
+                  <span>{activeExpiryLabel}</span>
+                  <ChevronDown className="w-3 h-3 ox-muted shrink-0" />
+                </button>
+                {expiryMenuOpen && (
+                  <div className="absolute left-0 top-7 w-40 rounded-md border ox-border ox-surface shadow-xl z-50 py-1 max-h-56 overflow-y-auto">
+                    <div className="px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider ox-muted border-b ox-border">
+                      Expiry Date
+                    </div>
+                    {expiries.length === 0 ? (
+                      <div className="px-2.5 py-2 text-[10px] ox-muted">Loading expiries...</div>
+                    ) : (
+                      expiries.map((exp) => {
+                        const isSelected = exp === activeExpiryLabel;
+                        return (
+                          <button
+                            key={exp}
+                            type="button"
+                            onClick={() => {
+                              onChangeExpiry?.(exp);
+                              setExpiryMenuOpen(false);
+                            }}
+                            className={`w-full px-2.5 py-1.5 text-left text-[10px] font-mono flex items-center justify-between cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-indigo-600 text-white font-semibold'
+                                : 'ox-text hover:bg-indigo-500/10'
+                            }`}
+                          >
+                            <span>{exp}</span>
+                            {isSelected && <Check className="w-3 h-3 shrink-0" />}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <span className="text-[11px] font-bold ox-text truncate">{displayTitle}</span>
+              {onSelectSymbol && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchOpen((v) => !v);
+                      setSearchQuery('');
+                      setSearchResults([]);
+                    }}
+                    title="Change option contract"
+                    className="p-0.5 rounded ox-muted hover:text-indigo-500 cursor-pointer"
+                  >
+                    <Search className="w-3 h-3" />
+                  </button>
+                  {searchOpen && (
+                    <div className="absolute left-0 top-6 w-56 rounded border ox-border ox-surface shadow-xl z-40 p-1.5 space-y-1">
+                      <input
+                        type="text"
+                        autoFocus
+                        value={searchQuery}
+                        onChange={(e) => handleSymbolSearch(e.target.value)}
+                        placeholder="Search strike, option..."
+                        className="w-full px-2 py-1 text-[11px] rounded border ox-input focus:outline-none focus:border-indigo-500"
+                      />
+                      {searchResults.length > 0 && (
+                        <div className="max-h-44 overflow-y-auto divide-y divide-slate-200/40 dark:divide-slate-800">
+                          {searchResults.map((inst) => (
+                            <button
+                              key={inst.symbol}
+                              type="button"
+                              onClick={() => {
+                                onSelectSymbol(inst.symbol);
+                                setSearchOpen(false);
+                              }}
+                              className="w-full px-1.5 py-1 text-left hover:bg-indigo-500/10 cursor-pointer"
+                            >
+                              <div className="text-[11px] font-semibold ox-text truncate">
+                                {inst.displayName}
+                              </div>
+                              <div className="text-[9px] font-mono ox-muted">
+                                {inst.exchange}:{inst.segment}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               )}
-            </div>
+            </>
           )}
 
           <span className="text-[11px] font-mono tabular-nums font-bold ox-text whitespace-nowrap">
@@ -1237,8 +1548,12 @@ export function ChartPanel({
           >
             VWAP
           </button>
-          <span className="text-[9px] font-mono text-emerald-600 dark:text-emerald-400 hidden xl:inline pl-1">
-            {chartError ? 'Offline' : feedSource === 'FYERS_LIVE' ? 'Live' : 'Live'}
+          <span className={`text-[9px] font-mono hidden xl:inline pl-1 ${statusClass}`}>
+            {chartError || brokerConnected === false
+              ? 'Offline'
+              : isQuoteLive
+                ? `Live · ${feedSource === 'UPSTOX_LIVE' ? 'Upstox' : 'Fyers'}`
+                : 'Syncing'}
           </span>
         </div>
       </div>

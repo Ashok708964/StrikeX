@@ -28,13 +28,19 @@ import { formatPrice, formatSignedInr } from '../lib/format.ts';
 
 interface PriceLadderPanelProps {
   mode: TradingMode;
+  symbol?: string;
   instrument: Instrument | null;
   quote: QuoteTick | undefined;
   openOrders: OrderRecord[];
   position: PositionRecord | undefined;
   variant?: 'default' | 'optionx-scalper';
   defaultFullDepth?: boolean;
+  defaultProduct?: ProductType;
+  defaultLots?: number;
+  brokerConnected?: boolean;
+  reloadTrigger?: number;
   onSelectSymbol: (symbol: string) => void;
+  onQuoteUpdate?: (tick: QuoteTick) => void;
   onPlaceLadderOrder: (params: {
     symbol: string;
     side: OrderSide;
@@ -50,17 +56,32 @@ interface PriceLadderPanelProps {
   onFlattenSymbol: (symbol: string, product: ProductType, fraction?: number) => void;
 }
 
-const UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'BANKEX'];
+const UNDERLYINGS = [
+  'NIFTY',
+  'BANKNIFTY',
+  'SENSEX',
+  'BANKEX',
+  'FINNIFTY',
+  'MIDCPNIFTY',
+  'CRUDEOIL',
+  'NATURALGAS',
+];
 
 export function PriceLadderPanel({
   mode,
+  symbol,
   instrument,
   quote,
   openOrders,
   position,
   variant = 'default',
   defaultFullDepth = false,
+  defaultProduct,
+  defaultLots,
+  brokerConnected = false,
+  reloadTrigger = 0,
   onSelectSymbol,
+  onQuoteUpdate,
   onPlaceLadderOrder,
   onCancelOrder,
   onCancelOrdersBySide,
@@ -68,17 +89,18 @@ export function PriceLadderPanel({
 }: PriceLadderPanelProps) {
   const lotSize = instrument?.lotSize ?? 75;
   const baseTick = instrument?.tickSize ?? 0.05;
+  const effectiveDefaultLots = Math.max(1, defaultLots ?? 1);
 
   const [fullMode, setFullMode] = useState(defaultFullDepth || variant !== 'optionx-scalper');
   const [railCollapsed, setRailCollapsed] = useState(false);
-  const [product, setProduct] = useState<ProductType>('MARGIN');
+  const [product, setProduct] = useState<ProductType>(defaultProduct ?? 'MARGIN');
   const [orderTypeSel, setOrderTypeSel] = useState<'MARKET' | 'LIMIT' | 'SL'>('MARKET');
   const [bracketMode, setBracketMode] = useState<'SINGLE' | 'BRACKET' | 'COVER'>('SINGLE');
   const [targetPts, setTargetPts] = useState(15);
   const [slPts, setSlPts] = useState(10);
   const [autoTrail, setAutoTrail] = useState(false);
   const [trailPts, setTrailPts] = useState(5);
-  const [qty, setQty] = useState(lotSize);
+  const [qty, setQty] = useState(lotSize * effectiveDefaultLots);
   const [qtyPresetsOpen, setQtyPresetsOpen] = useState(false);
   const [bidOfferOpen, setBidOfferOpen] = useState(false);
   const [ladderStep, setLadderStep] = useState(1.0);
@@ -98,22 +120,57 @@ export function PriceLadderPanel({
       .getOptionChain(currentUnderlying, instrument?.expiry)
       .then(setChain)
       .catch(() => {});
-  }, [currentUnderlying, instrument?.expiry]);
+  }, [currentUnderlying, instrument?.expiry, brokerConnected, reloadTrigger]);
 
-  // Immediately pull live 5-level Fyers market depth whenever the active tradable contract changes
+  const targetSymbol = instrument?.symbol ?? symbol ?? '';
+  const isIndex = instrument
+    ? instrument.instrumentType === 'INDEX'
+    : targetSymbol.toUpperCase().endsWith('-INDEX');
+
+  // Immediately pull live 5-level broker market depth whenever the active tradable contract changes
   const refreshLiveDepth = () => {
-    if (!instrument || instrument.instrumentType === 'INDEX') return;
+    if (!targetSymbol || isIndex) return;
     setDepthRefreshing(true);
     api
-      .getDepth(instrument.symbol)
+      .getDepth(targetSymbol)
+      .then((res) => {
+        if (res?.quote) onQuoteUpdate?.(res.quote);
+      })
       .catch(() => {})
       .finally(() => setDepthRefreshing(false));
   };
 
   useEffect(() => {
-    if (!instrument || instrument.instrumentType === 'INDEX') return;
-    void api.getDepth(instrument.symbol).catch(() => {});
-  }, [instrument?.symbol, instrument?.instrumentType]);
+    if (!targetSymbol || isIndex) return;
+    let cancelled = false;
+    setDepthRefreshing(true);
+    const pull = () =>
+      api
+        .getDepth(targetSymbol)
+        .then((res) => {
+          if (!cancelled && res?.quote) {
+            onQuoteUpdate?.(res.quote);
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+
+    let retryTimer: number | null = null;
+    void pull().then((ok) => {
+      if (!cancelled) setDepthRefreshing(false);
+      if (!cancelled && !ok) {
+        retryTimer = window.setTimeout(() => {
+          void pull();
+        }, 1200);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [targetSymbol, isIndex, brokerConnected, reloadTrigger, onQuoteUpdate]);
 
   useEffect(() => {
     if (quote && quote.ltp > 0 && autoCenter) {
@@ -121,17 +178,21 @@ export function PriceLadderPanel({
     } else if (!quote || quote.ltp <= 0) {
       setCenterPrice(0);
     }
-  }, [instrument?.symbol, quote?.ltp, autoCenter]);
+  }, [targetSymbol, quote?.ltp, autoCenter]);
 
   useEffect(() => {
-    setQty(lotSize);
-    setLadderStep(variant === 'optionx-scalper' ? 1.0 : (quote?.ltp ?? 100) > 200 ? 1.0 : 0.5);
-  }, [instrument?.symbol, lotSize, variant]);
+    if (defaultProduct) {
+      setProduct(defaultProduct);
+    }
+  }, [defaultProduct]);
 
-  const isIndex = instrument?.instrumentType === 'INDEX';
+  useEffect(() => {
+    setQty(lotSize * effectiveDefaultLots);
+    setLadderStep(variant === 'optionx-scalper' ? 1.0 : (quote?.ltp ?? 100) > 200 ? 1.0 : 0.5);
+  }, [targetSymbol, lotSize, effectiveDefaultLots, variant]);
   const symbolOpenOrders = openOrders.filter(
     (o) =>
-      o.symbol === instrument?.symbol &&
+      o.symbol === targetSymbol &&
       (o.status === 'OPEN' || o.status === 'PARTIALLY_FILLED'),
   );
   const openBuyCount = symbolOpenOrders.filter((o) => o.side === 'BUY').length;
@@ -321,7 +382,8 @@ export function PriceLadderPanel({
   // =========================================================================
   if (variant === 'optionx-scalper') {
     const isUp = (quote?.change ?? 0) >= 0;
-    const segmentLabel = instrument?.exchange === 'BSE' ? 'BFO' : 'NFO';
+    const segmentLabel =
+      instrument?.exchange === 'MCX' ? 'MCX' : instrument?.exchange === 'BSE' ? 'BFO' : 'NFO';
 
     return (
       <section className="h-full flex flex-col ox-surface select-none min-h-0">
@@ -505,7 +567,20 @@ export function PriceLadderPanel({
                   >
                     {UNDERLYINGS.map((u) => (
                       <option key={u} value={u}>
-                        {u} ({u === 'SENSEX' || u === 'BANKEX' ? 'BFO' : 'NFO'})
+                        {u === 'CRUDEOIL'
+                          ? 'CRUDE OIL'
+                          : u === 'NATURALGAS'
+                            ? 'NATURAL GAS'
+                            : u === 'MIDCPNIFTY'
+                              ? 'MIDCAPNIFTY'
+                              : u}{' '}
+                        (
+                        {u === 'CRUDEOIL' || u === 'NATURALGAS'
+                          ? 'MCX'
+                          : u === 'SENSEX' || u === 'BANKEX'
+                            ? 'BFO'
+                            : 'NFO'}
+                        )
                       </option>
                     ))}
                   </select>
@@ -853,11 +928,11 @@ export function PriceLadderPanel({
 
           {/* Right 5-Column OptionX Price Ladder (Buy | Bids | Price | Offers | Sell) */}
           <div className="flex-1 flex flex-col min-w-0 min-h-0 ox-surface">
-            <div className="grid grid-cols-[1.15fr_0.9fr_1.1fr_0.9fr_0.75fr] text-[10px] font-medium ox-muted border-b ox-border py-1.5 px-1 text-center shrink-0 bg-slate-50/70 dark:bg-slate-900/40">
-              <span className="text-left pl-1">Buy</span>
-              <span>Bids</span>
-              <span>Price</span>
-              <span>Offers</span>
+            <div className="grid grid-cols-[1fr_0.95fr_1.15fr_0.95fr_0.85fr] gap-0.5 text-[9.5px] font-medium ox-muted border-b ox-border py-1.5 px-1 text-center shrink-0 bg-slate-50/70 dark:bg-slate-900/40">
+              <span className="truncate">Buy</span>
+              <span className="truncate">Bids</span>
+              <span className="truncate">Price</span>
+              <span className="truncate">Offers</span>
               <span className="truncate">Sell</span>
             </div>
 
@@ -869,14 +944,18 @@ export function PriceLadderPanel({
                 </div>
               ) : priceRows.length === 0 ? (
                 <div className="p-4 text-center text-xs ox-muted space-y-2.5">
-                  <p>Waiting for live Fyers market depth for {instrument?.displayName ?? 'selected contract'}...</p>
+                  <p>
+                    {depthRefreshing
+                      ? `Fetching live market depth for ${instrument?.displayName ?? targetSymbol}...`
+                      : `Waiting for live market depth for ${instrument?.displayName ?? targetSymbol}...`}
+                  </p>
                   <button
                     type="button"
                     onClick={refreshLiveDepth}
                     disabled={depthRefreshing}
                     className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-sans font-semibold cursor-pointer disabled:opacity-50"
                   >
-                    {depthRefreshing ? 'Fetching Depth...' : 'Fetch Live Depth'}
+                    {depthRefreshing ? 'Fetching Depth...' : 'Refresh Live Depth'}
                   </button>
                 </div>
               ) : (
@@ -894,7 +973,7 @@ export function PriceLadderPanel({
                   return (
                     <div
                       key={price}
-                      className={`grid grid-cols-[1.15fr_0.9fr_1.1fr_0.9fr_0.75fr] items-center h-[24px] text-center border-b ${
+                      className={`grid grid-cols-[1fr_0.95fr_1.15fr_0.95fr_0.85fr] items-center h-[24px] text-center border-b ${
                         isLtp
                           ? 'border-b-2 border-[#3B5BDB]'
                           : 'border-slate-100 dark:border-slate-800/80 hover:bg-indigo-50/40 dark:hover:bg-indigo-500/10'
@@ -1475,14 +1554,18 @@ export function PriceLadderPanel({
               </div>
             ) : priceRows.length === 0 ? (
               <div className="p-4 text-center text-xs ox-muted space-y-2">
-                <p>Waiting for live Fyers market depth...</p>
+                <p>
+                  {depthRefreshing
+                    ? 'Fetching live market depth...'
+                    : 'Waiting for live market depth...'}
+                </p>
                 <button
                   type="button"
                   onClick={refreshLiveDepth}
                   disabled={depthRefreshing}
                   className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-sans font-semibold cursor-pointer disabled:opacity-50"
                 >
-                  {depthRefreshing ? 'Fetching Depth...' : 'Fetch Live Depth'}
+                  {depthRefreshing ? 'Fetching Depth...' : 'Refresh Live Depth'}
                 </button>
               </div>
             ) : (

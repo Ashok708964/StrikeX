@@ -38,6 +38,7 @@ import {
   saveUserWorkspaceConfig,
 } from './server/db.ts';
 import {
+  autoRenewBrokerIfEligible,
   BROKER_METADATA,
   buildBrokerAuthUrl,
   checkActiveBrokerHealthAndFunds,
@@ -45,12 +46,15 @@ import {
   disconnectActiveBroker,
   getActiveBrokerId,
   getActiveBrokerStatus,
+  getBrokerStatusFor,
   listAllBrokerStatuses,
   normalizeBrokerId,
   reconcileActiveBrokerLiveState,
   refreshActiveBrokerFunds,
   setActiveBroker,
+  triggerBrokerAutoToken,
 } from './server/brokerRouter.ts';
+import { handleUpstoxNotifierWebhook } from './server/brokerAdapters.ts';
 import {
   buildFyersAuthorizeUrl,
   checkFyersHealthAndFunds,
@@ -83,6 +87,8 @@ import {
   triggerKillSwitch,
 } from './server/orderEngine.ts';
 import {
+  ensureLiveMcxFrontMonthFutures,
+  getChartUnderlyingsList,
   getInstrument,
   getSymbolMasterInfo,
   searchInstruments,
@@ -98,6 +104,7 @@ interface AuthedRequest extends Request {
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 app.use(cookieParser());
 
 const STATE_COOKIE_OPTS = {
@@ -172,11 +179,15 @@ function buildTerminalSnapshot(userId: string, mode: TradingMode): TerminalSnaps
       .all(userId, mode) as Array<Record<string, unknown>>
   ).map(mapAlgoRow);
 
+  const liveFeedProvider = resolveLiveFeedProvider(userId);
+
   return {
     mode,
     paperAccount,
     safetyLimits,
     brokerStatus,
+    liveFeedConnected: Boolean(liveFeedProvider),
+    liveFeedProvider,
     orders,
     trades,
     positions,
@@ -308,6 +319,10 @@ app.post('/api/brokers/select', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   const activeStatus = setActiveBroker(req.user!.id, brokerId);
+  const feedProvider = resolveLiveFeedProvider(req.user!.id);
+  marketEngine.clearUserFeedState(req.user!.id, feedProvider, Boolean(feedProvider));
+  lastBroadcastFeedStatus.delete(req.user!.id);
+  notifyUserFeedStatusIfChanged(req.user!.id);
   res.json({
     activeBroker: brokerId,
     activeStatus,
@@ -321,7 +336,9 @@ app.get('/api/brokers/:broker/auth-url', requireAuth, (req: AuthedRequest, res) 
     res.status(400).json({ error: 'Unsupported broker.' });
     return;
   }
-  const { state, nonce } = createFyersOAuthState(req.user!.id, brokerId);
+  setActiveBroker(req.user!.id, brokerId);
+  const openerOrigin = typeof req.query['origin'] === 'string' ? req.query['origin'] : undefined;
+  const { state, nonce } = createFyersOAuthState(req.user!.id, brokerId, openerOrigin);
   const built = buildBrokerAuthUrl(req.user!.id, brokerId, state);
   if ('error' in built) {
     res.status(400).json({ error: built.error });
@@ -331,8 +348,80 @@ app.get('/api/brokers/:broker/auth-url', requireAuth, (req: AuthedRequest, res) 
     ...STATE_COOKIE_OPTS,
     maxAge: 10 * 60 * 1000,
   });
-  res.json({ url: built.url });
+  res.json({
+    url: built.url,
+    redirectUri: built.redirectUri,
+    clientIdMasked: built.clientIdMasked,
+  });
 });
+
+app.post('/api/brokers/:broker/auto-token', requireAuth, async (req: AuthedRequest, res) => {
+  const brokerId = normalizeBrokerId(req.params.broker);
+  if (!brokerId) {
+    res.status(400).json({ error: 'Unsupported broker.' });
+    return;
+  }
+  const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : undefined;
+  const totp = typeof req.body?.totp === 'string' ? req.body.totp.trim() : undefined;
+  const result = await triggerBrokerAutoToken(req.user!.id, brokerId, { pin, totp });
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  if (result.mode === 'IMMEDIATE') {
+    lastBroadcastFeedStatus.delete(req.user!.id);
+    broadcastToUser(req.user!.id, {
+      type: 'STATE_SYNC',
+      payload: { reason: 'BROKER_AUTO_TOKEN_RENEWED', broker: brokerId },
+    });
+  }
+  res.json({
+    ...result,
+    brokers: listAllBrokerStatuses(req.user!.id),
+  });
+});
+
+// Public Notifier Webhook for Upstox v3 Automated Access Token Generation
+// Upstox sends POST with { client_id, user_id, access_token, token_type, expires_at, issued_at }
+app.post(
+  ['/api/brokers/upstox/notifier', '/api/webhooks/upstox/token'],
+  express.text({ type: '*/*', limit: '1mb' }),
+  async (req, res) => {
+    try {
+      let body: Record<string, unknown> = {};
+      if (typeof req.body === 'string' && req.body.trim()) {
+        try {
+          body = JSON.parse(req.body) as Record<string, unknown>;
+        } catch {
+          body = {};
+        }
+      } else if (req.body && typeof req.body === 'object') {
+        body = req.body as Record<string, unknown>;
+      }
+      const handled = await handleUpstoxNotifierWebhook(body);
+      if (handled.matchedUserIds.length > 0) {
+        for (const uid of handled.matchedUserIds) {
+          lastBroadcastFeedStatus.delete(uid);
+          marketEngine.setUserFeedState(uid, {
+            status: 'LIVE',
+            provider: 'UPSTOX',
+            lastTickAt: marketEngine.getUserFeedState(uid).lastTickAt,
+            lastError: null,
+          });
+          notifyUserFeedStatusIfChanged(uid);
+          broadcastToUser(uid, {
+            type: 'STATE_SYNC',
+            payload: { reason: 'UPSTOX_AUTO_TOKEN_APPROVED', broker: 'UPSTOX' },
+          });
+        }
+      }
+      res.status(200).json({ ok: true, matched: handled.matchedUserIds.length });
+    } catch (err) {
+      console.error('Upstox notifier webhook error:', err);
+      res.status(200).json({ ok: false });
+    }
+  },
+);
 
 app.post('/api/brokers/:broker/connect', requireAuth, async (req: AuthedRequest, res) => {
   const brokerId = normalizeBrokerId(req.params.broker);
@@ -352,6 +441,10 @@ app.post('/api/brokers/:broker/connect', requireAuth, async (req: AuthedRequest,
     res.status(400).json({ error: result.error });
     return;
   }
+  const feedProvider = resolveLiveFeedProvider(req.user!.id);
+  marketEngine.clearUserFeedState(req.user!.id, feedProvider, Boolean(feedProvider));
+  lastBroadcastFeedStatus.delete(req.user!.id);
+  notifyUserFeedStatusIfChanged(req.user!.id);
   res.json({
     ok: true,
     status: result.status,
@@ -396,6 +489,10 @@ app.post('/api/brokers/:broker/disconnect', requireAuth, (req: AuthedRequest, re
     return;
   }
   const status = disconnectActiveBroker(req.user!.id, brokerId);
+  const feedProvider = resolveLiveFeedProvider(req.user!.id);
+  marketEngine.clearUserFeedState(req.user!.id, feedProvider, Boolean(feedProvider));
+  lastBroadcastFeedStatus.delete(req.user!.id);
+  notifyUserFeedStatusIfChanged(req.user!.id);
   res.json({ ok: true, status, brokers: listAllBrokerStatuses(req.user!.id) });
 });
 
@@ -434,10 +531,28 @@ app.get(['/auth/callback/:broker', '/auth/callback/:broker/'], async (req, res) 
 
   const verified = consumeFyersOAuthState(state, stateNonce);
   if (error || !code || !verified.valid || !verified.userId) {
+    const reasonMsg =
+      error ||
+      (!code
+        ? `${meta.name} did not return an authorization code. Check that your Redirect URL matches exactly.`
+        : verified.reason === 'missing_cookie'
+          ? `Browser blocked the ${meta.name} OAuth state cookie. Allow third-party cookies or copy the code below into StrikeX.`
+          : verified.reason === 'unknown_or_expired_state'
+            ? `${meta.name} OAuth state expired or was issued by a different server instance. Copy the code below into StrikeX or retry.`
+            : `Invalid or expired ${meta.name} OAuth state.`);
     res
       .status(400)
       .type('html')
-      .send(renderOAuthCallbackHtml(false, error || `Invalid or expired ${meta.name} OAuth state.`, meta.name, brokerId));
+      .send(
+        renderOAuthCallbackHtml(
+          false,
+          reasonMsg,
+          meta.name,
+          brokerId,
+          !error && code ? code : undefined,
+          verified.openerOrigin,
+        ),
+      );
     return;
   }
 
@@ -449,17 +564,24 @@ app.get(['/auth/callback/:broker', '/auth/callback/:broker/'], async (req, res) 
       code,
     });
     if (!connected.ok) {
-      res.status(400).type('html').send(renderOAuthCallbackHtml(false, connected.error, meta.name, brokerId));
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, connected.error, meta.name, brokerId, undefined, verified.openerOrigin));
       return;
     }
     await reconcileActiveBrokerLiveState(verified.userId, brokerId).catch(() => {});
-    res.type('html').send(renderOAuthCallbackHtml(true, undefined, meta.name, brokerId));
+    const feedProvider = resolveLiveFeedProvider(verified.userId);
+    marketEngine.clearUserFeedState(verified.userId, feedProvider, Boolean(feedProvider));
+    lastBroadcastFeedStatus.delete(verified.userId);
+    broadcastToUser(verified.userId, { type: 'STATE_SYNC', payload: { reason: 'BROKER_OAUTH_CONNECTED', broker: brokerId } });
+    res.type('html').send(renderOAuthCallbackHtml(true, undefined, meta.name, brokerId, undefined, verified.openerOrigin));
   } catch (err) {
     console.error(`${meta.name} callback error:`, err);
     res
       .status(500)
       .type('html')
-      .send(renderOAuthCallbackHtml(false, `${meta.name} token exchange failed.`, meta.name, brokerId));
+      .send(renderOAuthCallbackHtml(false, `${meta.name} token exchange failed.`, meta.name, brokerId, undefined, verified.openerOrigin));
   }
 });
 
@@ -488,7 +610,8 @@ app.post('/api/fyers/credentials', requireAuth, (req: AuthedRequest, res) => {
 });
 
 app.get('/api/fyers/auth-url', requireAuth, (req: AuthedRequest, res) => {
-  const { state, nonce } = createFyersOAuthState(req.user!.id, 'FYERS');
+  const openerOrigin = typeof req.query['origin'] === 'string' ? req.query['origin'] : undefined;
+  const { state, nonce } = createFyersOAuthState(req.user!.id, 'FYERS', openerOrigin);
   const built = buildFyersAuthorizeUrl(req.user!.id, state);
   if ('error' in built) {
     res.status(400).json({ error: built.error });
@@ -522,28 +645,74 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 
   const verified = consumeFyersOAuthState(state, stateNonce);
   if (error || !authCode || !verified.valid || !verified.userId) {
+    const reasonMsg =
+      error ||
+      (!authCode
+        ? 'Fyers did not return an auth_code. Check that your Fyers App Redirect URL matches the published URL exactly.'
+        : verified.reason === 'missing_cookie'
+          ? 'Browser blocked the Fyers OAuth state cookie. Allow third-party cookies or copy the auth_code below and paste it into StrikeX.'
+          : verified.reason === 'unknown_or_expired_state'
+            ? 'Fyers OAuth state expired or was issued by another instance. Copy the auth_code below into StrikeX or retry login.'
+            : 'Invalid or expired Fyers OAuth state.');
     res
       .status(400)
       .type('html')
-      .send(renderOAuthCallbackHtml(false, error || 'Invalid or expired Fyers OAuth state.', 'Fyers', 'FYERS'));
+      .send(
+        renderOAuthCallbackHtml(
+          false,
+          reasonMsg,
+          'Fyers',
+          'FYERS',
+          !error && authCode ? authCode : undefined,
+          verified.openerOrigin,
+        ),
+      );
     return;
   }
 
+  const targetBroker = normalizeBrokerId(verified.broker) ?? 'FYERS';
+  const targetMeta = BROKER_METADATA[targetBroker];
+
   try {
-    setActiveBroker(verified.userId, 'FYERS');
-    const exchanged = await exchangeFyersAuthCode(verified.userId, authCode);
-    if (!exchanged.ok) {
-      res.status(400).type('html').send(renderOAuthCallbackHtml(false, exchanged.error, 'Fyers', 'FYERS'));
+    setActiveBroker(verified.userId, targetBroker);
+    if (targetBroker === 'FYERS') {
+      const exchanged = await exchangeFyersAuthCode(verified.userId, authCode);
+      if (!exchanged.ok) {
+        res
+          .status(400)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, exchanged.error, 'Fyers', 'FYERS', undefined, verified.openerOrigin));
+        return;
+      }
+      await reconcileFyersLiveState(verified.userId);
+      lastBroadcastFeedStatus.delete(verified.userId);
+      broadcastToUser(verified.userId, { type: 'STATE_SYNC', payload: { reason: 'BROKER_OAUTH_CONNECTED', broker: 'FYERS' } });
+      res.type('html').send(renderOAuthCallbackHtml(true, undefined, 'Fyers', 'FYERS', undefined, verified.openerOrigin));
       return;
     }
-    await reconcileFyersLiveState(verified.userId);
-    res.type('html').send(renderOAuthCallbackHtml(true, undefined, 'Fyers', 'FYERS'));
+
+    const connected = await connectOrExchangeBroker({
+      userId: verified.userId,
+      broker: targetBroker,
+      code: authCode,
+    });
+    if (!connected.ok) {
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, connected.error, targetMeta.name, targetBroker, undefined, verified.openerOrigin));
+      return;
+    }
+    await reconcileActiveBrokerLiveState(verified.userId, targetBroker).catch(() => {});
+    lastBroadcastFeedStatus.delete(verified.userId);
+    broadcastToUser(verified.userId, { type: 'STATE_SYNC', payload: { reason: 'BROKER_OAUTH_CONNECTED', broker: targetBroker } });
+    res.type('html').send(renderOAuthCallbackHtml(true, undefined, targetMeta.name, targetBroker, undefined, verified.openerOrigin));
   } catch (err) {
-    console.error('Fyers callback error:', err);
+    console.error(`${targetMeta.name} callback error:`, err);
     res
       .status(500)
       .type('html')
-      .send(renderOAuthCallbackHtml(false, 'Fyers token exchange failed.', 'Fyers', 'FYERS'));
+      .send(renderOAuthCallbackHtml(false, `${targetMeta.name} token exchange failed.`, targetMeta.name, targetBroker, undefined, verified.openerOrigin));
   }
 });
 
@@ -560,6 +729,9 @@ app.post('/api/fyers/exchange-code', requireAuth, async (req: AuthedRequest, res
     return;
   }
   await reconcileFyersLiveState(req.user!.id);
+  marketEngine.clearUserFeedState(req.user!.id, 'FYERS', true);
+  lastBroadcastFeedStatus.delete(req.user!.id);
+  notifyUserFeedStatusIfChanged(req.user!.id);
   res.json({ ok: true, status: getFyersBrokerStatus(req.user!.id) });
 });
 
@@ -590,7 +762,13 @@ app.post('/api/fyers/disconnect', requireAuth, (req: AuthedRequest, res) => {
 // ---------------------------------------------------------------------------
 app.get('/api/terminal/snapshot', requireAuth, async (req: AuthedRequest, res) => {
   const mode = parseMode(req.query['mode']);
-  const broker = getActiveBrokerStatus(req.user!.id);
+  let broker = getActiveBrokerStatus(req.user!.id);
+  if (!broker.connected) {
+    const renewed = await autoRenewBrokerIfEligible(req.user!.id, broker.broker).catch(() => false);
+    if (renewed) {
+      broker = getActiveBrokerStatus(req.user!.id);
+    }
+  }
   if (broker.connected) {
     const now = Date.now();
     if (mode === 'LIVE' && (!broker.lastReconciledAt || now - broker.lastReconciledAt > 8000)) {
@@ -623,10 +801,15 @@ app.post('/api/instruments/sync-master', requireAuth, async (req: AuthedRequest,
 
 function resolveLiveFeedProvider(userId: string): LiveFeedProvider | null {
   const broker = getActiveBrokerStatus(userId);
-  if (!broker.connected) return null;
-  if (broker.broker === 'FYERS' || broker.broker === 'UPSTOX') {
+  if (broker.connected && (broker.broker === 'FYERS' || broker.broker === 'UPSTOX')) {
     return broker.broker;
   }
+  // If user is trading via another execution broker (Dhan/Zerodha/AngelOne/5Paisa) or disconnected primary,
+  // check if either Fyers or Upstox live data session is connected for streaming quotes & charts.
+  const fyers = getBrokerStatusFor(userId, 'FYERS');
+  if (fyers.connected) return 'FYERS';
+  const upstox = getBrokerStatusFor(userId, 'UPSTOX');
+  if (upstox.connected) return 'UPSTOX';
   return null;
 }
 
@@ -640,19 +823,37 @@ app.get('/api/market/quotes', requireAuth, async (req: AuthedRequest, res) => {
   const provider = resolveLiveFeedProvider(req.user!.id);
   if (syms.length > 0 && provider) {
     const now = Date.now();
-    const needsFetch = syms.some((s) => {
-      const q = marketEngine.getQuote(s);
-      return !q || now - q.timestamp > 4000;
-    });
+    const userFeed = marketEngine.getUserFeedState(req.user!.id);
+    const needsFetch =
+      userFeed.status !== 'LIVE' ||
+      syms.some((s) => {
+        const q = marketEngine.getQuote(s);
+        return !q || now - q.timestamp > 1000;
+      });
     if (needsFetch) {
-      try {
-        await marketEngine.overlayBrokerLiveFeed(req.user!.id, provider, syms);
-      } catch {
-        // Return whatever live quotes are cached if transient broker error occurs
-      }
+      const ladderSym = syms.find((s) => !s.endsWith('-INDEX'));
+      await pullBrokerLiveFeedForUser(req.user!.id, syms, ladderSym, 800);
     }
+  } else if (!provider) {
+    marketEngine.setUserFeedState(req.user!.id, {
+      status: 'DISCONNECTED',
+      provider: null,
+      lastTickAt: marketEngine.getUserFeedState(req.user!.id).lastTickAt,
+      lastError: null,
+    });
   }
-  res.json({ quotes: marketEngine.getQuotes(syms) });
+
+  res.json({
+    quotes: marketEngine.getQuotes(syms),
+    provider,
+    feedStatus: marketEngine.getUserFeedState(req.user!.id),
+    serverTime: Date.now(),
+  });
+});
+
+app.get('/api/market/underlyings', requireAuth, async (_req, res) => {
+  await ensureLiveMcxFrontMonthFutures();
+  res.json({ underlyings: getChartUnderlyingsList() });
 });
 
 app.get('/api/market/depth', requireAuth, async (req: AuthedRequest, res) => {
@@ -701,8 +902,13 @@ app.get('/api/market/option-chain', requireAuth, async (req: AuthedRequest, res)
   const underlying = typeof req.query['underlying'] === 'string' ? req.query['underlying'] : 'NIFTY';
   const expiry = typeof req.query['expiry'] === 'string' ? req.query['expiry'] : undefined;
   const broker = getActiveBrokerStatus(req.user!.id);
+  const provider = resolveLiveFeedProvider(req.user!.id);
+  const effectiveProvider =
+    broker.broker === 'UPSTOX' || broker.broker === 'FYERS'
+      ? broker.broker
+      : (provider ?? broker.broker);
   const result =
-    broker.broker === 'UPSTOX'
+    effectiveProvider === 'UPSTOX'
       ? await fetchUpstoxLiveOptionChain(req.user!.id, underlying, expiry)
       : await fetchFyersLiveOptionChain(req.user!.id, underlying, expiry);
   if (!result.ok) {
@@ -1303,8 +1509,17 @@ marketEngine.subscribeTicks((ticks: QuoteTick[]) => {
   }
 });
 
-const livePollInFlight = new Set<string>();
+const livePollInFlight = new Map<string, Promise<void>>();
 const lastLivePullAt = new Map<string, number>();
+const lastBroadcastFeedStatus = new Map<string, string>();
+
+function notifyUserFeedStatusIfChanged(userId: string): void {
+  const st = marketEngine.getUserFeedState(userId);
+  const sig = `${st.status}|${st.provider ?? ''}|${st.lastError ?? ''}`;
+  if (lastBroadcastFeedStatus.get(userId) === sig) return;
+  lastBroadcastFeedStatus.set(userId, sig);
+  broadcastToUser(userId, { type: 'BROKER_FEED_STATUS', payload: st });
+}
 
 async function pullBrokerLiveFeedForUser(
   userId: string,
@@ -1312,23 +1527,42 @@ async function pullBrokerLiveFeedForUser(
   ladderSymbol?: string,
   minIntervalMs = 0,
 ): Promise<void> {
-  if (livePollInFlight.has(userId)) return;
+  const existing = livePollInFlight.get(userId);
+  if (existing) {
+    return existing;
+  }
   const now = Date.now();
   if (minIntervalMs > 0 && now - (lastLivePullAt.get(userId) ?? 0) < minIntervalMs) {
     return;
   }
   const provider = resolveLiveFeedProvider(userId);
-  if (!provider) return;
-
-  livePollInFlight.add(userId);
-  lastLivePullAt.set(userId, now);
-  try {
-    await marketEngine.overlayBrokerLiveFeed(userId, provider, symbols, ladderSymbol);
-  } catch {
-    // Transient broker polling error handled gracefully without interrupting WS hub
-  } finally {
-    livePollInFlight.delete(userId);
+  if (!provider) {
+    marketEngine.setUserFeedState(userId, {
+      status: 'DISCONNECTED',
+      provider: null,
+      lastTickAt: marketEngine.getUserFeedState(userId).lastTickAt,
+      lastError: null,
+    });
+    notifyUserFeedStatusIfChanged(userId);
+    return;
   }
+
+  lastLivePullAt.set(userId, now);
+  const run = (async () => {
+    try {
+      await marketEngine.overlayBrokerLiveFeed(userId, provider, symbols, ladderSymbol, {
+        depthIntervalMs: 3000,
+      });
+      notifyUserFeedStatusIfChanged(userId);
+    } catch {
+      notifyUserFeedStatusIfChanged(userId);
+    } finally {
+      livePollInFlight.delete(userId);
+    }
+  })();
+
+  livePollInFlight.set(userId, run);
+  return run;
 }
 
 // Rate-limited live broker feed poller for connected Fyers / Upstox users
@@ -1384,7 +1618,7 @@ setInterval(() => {
       void refreshActiveBrokerFunds(uid, false).catch(() => {});
     }
   }
-}, 8000);
+}, 15000);
 
 // ---------------------------------------------------------------------------
 // 7. Start HTTP + WS + Vite / Production Static Server on Port 3000
@@ -1420,11 +1654,29 @@ async function startServer() {
           }
           conn.userId = user.id;
           ws.send(JSON.stringify({ type: 'AUTH_OK', payload: { userId: user.id } }));
+          ws.send(
+            JSON.stringify({
+              type: 'BROKER_FEED_STATUS',
+              payload: marketEngine.getUserFeedState(user.id),
+            }),
+          );
           const cached = marketEngine.getQuotes(Array.from(conn.subscriptions));
           if (cached.length > 0) {
             ws.send(JSON.stringify({ type: 'TICKS', payload: cached }));
           }
-          void pullBrokerLiveFeedForUser(user.id, Array.from(conn.subscriptions), undefined, 500);
+          void (async () => {
+            if (!resolveLiveFeedProvider(user.id)) {
+              const renewed = await autoRenewBrokerIfEligible(user.id).catch(() => false);
+              if (renewed) {
+                lastBroadcastFeedStatus.delete(user.id);
+                broadcastToUser(user.id, {
+                  type: 'STATE_SYNC',
+                  payload: { reason: 'BROKER_AUTO_TOKEN_RENEWED' },
+                });
+              }
+            }
+            await pullBrokerLiveFeedForUser(user.id, Array.from(conn.subscriptions), undefined, 300);
+          })();
         } else if (msg.type === 'SUBSCRIBE' && conn.userId) {
           if (Array.isArray(msg.symbols)) {
             conn.subscriptions = new Set([
@@ -1448,7 +1700,6 @@ async function startServer() {
             conn.userId,
             Array.from(conn.subscriptions),
             conn.activeLadderSymbol ?? undefined,
-            500,
           );
         } else if (msg.type === 'PING') {
           ws.send(JSON.stringify({ type: 'PONG', payload: Date.now() }));

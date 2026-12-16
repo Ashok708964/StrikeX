@@ -66,7 +66,7 @@ export function IvChartsWidget({
       }
     } catch (err) {
       setChainsByExpiry({});
-      setError(err instanceof Error ? err.message : 'Unable to load live Fyers IV surface.');
+      setError(err instanceof Error ? err.message : 'Unable to load live IV surface.');
     } finally {
       setLoading(false);
     }

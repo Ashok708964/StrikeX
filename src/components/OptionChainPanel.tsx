@@ -50,7 +50,7 @@ export function OptionChainPanel({
     try {
       const data = await api.getOptionChain(u, exp || undefined);
       if (!data || !Array.isArray(data.rows) || data.rows.length === 0) {
-        throw new Error('Live Fyers Option Chain returned no strikes.');
+        throw new Error('Live Option Chain returned no strikes.');
       }
       setChain(data);
       const expiries = Array.isArray(data.expiries) ? data.expiries : [];
@@ -175,7 +175,7 @@ export function OptionChainPanel({
             </button>
           </div>
         ) : !chain ? (
-          <div className="p-6 text-center text-xs ox-muted">Loading live Fyers option chain...</div>
+          <div className="p-6 text-center text-xs ox-muted">Loading live option chain...</div>
         ) : (
           <table className="w-full text-[11px] font-mono tabular-nums border-collapse">
             <thead className="sticky top-0 z-10 ox-surface-alt ox-muted border-b ox-border">

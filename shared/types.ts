@@ -1,6 +1,6 @@
 export type TradingMode = 'PAPER' | 'LIVE';
 
-export type Exchange = 'NSE' | 'BSE';
+export type Exchange = 'NSE' | 'BSE' | 'MCX';
 export type Segment = 'CM' | 'FO';
 export type InstrumentType = 'EQ' | 'FUT' | 'CE' | 'PE' | 'INDEX';
 export type OrderSide = 'BUY' | 'SELL';
@@ -276,6 +276,20 @@ export interface PaperAccount {
 
 export type BrokerId = 'DHAN' | 'ZERODHA' | 'UPSTOX' | 'ANGELONE' | 'FYERS' | 'FIVEPAISA';
 
+export interface EnvVarCheckItem {
+  name: string;
+  set: boolean;
+  optional: boolean;
+  hint: string;
+}
+
+export interface BrokerCredentialMode {
+  id: string;
+  title: string;
+  vars: string[];
+  summary: string;
+}
+
 export interface BrokerCatalogItem {
   id: BrokerId;
   name: string;
@@ -289,7 +303,15 @@ export interface BrokerCatalogItem {
   clientName: string | null;
   credentialMasked: string | null;
   redirectUri: string;
+  redirectUriSource?: 'ENV_OVERRIDE' | 'APP_URL';
   requiredEnvVars: string[];
+  envVarChecks?: EnvVarCheckItem[];
+  credentialModes?: BrokerCredentialMode[];
+  notifierUrl?: string;
+  tokenRequestPending?: boolean;
+  hasRefreshToken?: boolean;
+  hasPinConfigured?: boolean;
+  autoTokenSupported?: boolean;
   isActive: boolean;
 }
 
@@ -317,7 +339,15 @@ export interface BrokerStatus {
     realizedPnl: number;
   } | null;
   redirectUri: string;
+  redirectUriSource?: 'ENV_OVERRIDE' | 'APP_URL';
+  notifierUrl?: string;
+  tokenRequestPending?: boolean;
+  hasRefreshToken?: boolean;
+  hasPinConfigured?: boolean;
+  autoTokenSupported?: boolean;
   requiredEnvVars: string[];
+  envVarChecks?: EnvVarCheckItem[];
+  credentialModes?: BrokerCredentialMode[];
 }
 
 export interface WorkspaceTab {
@@ -326,6 +356,7 @@ export interface WorkspaceTab {
   layout: 'SCALPER' | 'CHAIN' | 'BASKET' | 'RISK';
   symbol: string;
   underlying: string;
+  expiry?: string;
   timeframe: '1m' | '3m' | '5m' | '15m' | '1D';
 }
 
@@ -390,6 +421,8 @@ export interface TerminalSnapshot {
   paperAccount: PaperAccount;
   safetyLimits: SafetyLimits;
   brokerStatus: BrokerStatus;
+  liveFeedConnected?: boolean;
+  liveFeedProvider?: 'FYERS' | 'UPSTOX' | null;
   orders: OrderRecord[];
   trades: TradeRecord[];
   positions: PositionRecord[];

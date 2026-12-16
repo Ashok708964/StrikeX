@@ -76,6 +76,18 @@ db.exec(`
     PRIMARY KEY (user_id, broker)
   );
 
+  CREATE TABLE IF NOT EXISTS upstox_token_requests (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    api_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    authorization_expiry INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_upstox_req_user ON upstox_token_requests(user_id, created_at DESC);
+
   CREATE TABLE IF NOT EXISTS paper_accounts (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     starting_capital REAL NOT NULL DEFAULT 1000000,
@@ -275,6 +287,17 @@ db.exec(`
     SELECT RAISE(ABORT, 'Audit logs are strictly append-only');
   END;
 `);
+
+// Safe additive schema migrations for existing databases
+const brokerConnCols = new Set(
+  (db.prepare(`PRAGMA table_info(broker_connections)`).all() as Array<{ name: string }>).map((c) => c.name),
+);
+if (!brokerConnCols.has('refresh_token_enc')) {
+  db.exec(`ALTER TABLE broker_connections ADD COLUMN refresh_token_enc TEXT`);
+}
+if (!brokerConnCols.has('pin_enc')) {
+  db.exec(`ALTER TABLE broker_connections ADD COLUMN pin_enc TEXT`);
+}
 
 export const DEFAULT_WATCHLIST: string[] = [
   'NSE:NIFTY50-INDEX',

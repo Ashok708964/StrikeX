@@ -11,6 +11,8 @@ interface OptionAnalyticsPanelProps {
   ceSymbol: string;
   peSymbol: string;
   quotes: Record<string, QuoteTick>;
+  brokerConnected?: boolean;
+  reloadTrigger?: number;
   onSelectSymbol: (symbol: string) => void;
 }
 
@@ -31,6 +33,8 @@ export function OptionAnalyticsPanel({
   ceSymbol,
   peSymbol,
   quotes,
+  brokerConnected = false,
+  reloadTrigger = 0,
   onSelectSymbol,
 }: OptionAnalyticsPanelProps) {
   const [subTab, setSubTab] = useState<AnalyticsSubTab>('OVERVIEW');
@@ -62,7 +66,7 @@ export function OptionAnalyticsPanel({
       const res = await api.getOptionChain(u, exp || undefined);
       if (reqId !== requestIdRef.current) return;
       if (!res || !Array.isArray(res.rows) || res.rows.length === 0) {
-        throw new Error('Live Fyers Option Chain returned no strikes.');
+        throw new Error('Live Option Chain returned no strikes.');
       }
       setChain(res);
       const expiries = Array.isArray(res.expiries) ? res.expiries : [];
@@ -83,7 +87,7 @@ export function OptionAnalyticsPanel({
       void fetchChain(normalizedUnderlying, selectedExpiry || undefined);
     }, 10_000);
     return () => window.clearInterval(id);
-  }, [normalizedUnderlying, selectedExpiry]);
+  }, [normalizedUnderlying, selectedExpiry, brokerConnected, reloadTrigger]);
 
   const metrics = useMemo(() => {
     const rows = Array.isArray(chain?.rows) ? chain.rows : [];

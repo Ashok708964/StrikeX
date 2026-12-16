@@ -20,10 +20,19 @@ export type LiveFeedProvider = 'FYERS' | 'UPSTOX';
 
 type TickListener = (ticks: QuoteTick[]) => void;
 
+export interface UserLiveFeedState {
+  status: 'LIVE' | 'DEGRADED' | 'TOKEN_EXPIRED' | 'DISCONNECTED';
+  provider: LiveFeedProvider | null;
+  lastTickAt: number;
+  lastError: string | null;
+}
+
 class MarketEngine {
   private quotes = new Map<string, QuoteTick>();
   private candleCache = new Map<string, CandleBar[]>();
   private listeners = new Set<TickListener>();
+  private userFeedStates = new Map<string, UserLiveFeedState>();
+  private lastDepthFetchAt = new Map<string, number>();
 
   /**
    * Kept as a no-op for compatibility; all market ticks come exclusively from live broker feeds.
@@ -41,6 +50,37 @@ class MarketEngine {
     return () => this.listeners.delete(listener);
   }
 
+  getUserFeedState(userId: string): UserLiveFeedState {
+    return (
+      this.userFeedStates.get(userId) ?? {
+        status: 'DISCONNECTED',
+        provider: null,
+        lastTickAt: 0,
+        lastError: null,
+      }
+    );
+  }
+
+  setUserFeedState(userId: string, next: UserLiveFeedState): boolean {
+    const prev = this.userFeedStates.get(userId);
+    const changed =
+      !prev ||
+      prev.status !== next.status ||
+      prev.provider !== next.provider ||
+      prev.lastError !== next.lastError;
+    this.userFeedStates.set(userId, next);
+    return changed;
+  }
+
+  clearUserFeedState(userId: string, provider: LiveFeedProvider | null = null, connected = false): void {
+    this.userFeedStates.set(userId, {
+      status: connected ? 'LIVE' : 'DISCONNECTED',
+      provider,
+      lastTickAt: this.getUserFeedState(userId).lastTickAt,
+      lastError: null,
+    });
+  }
+
   /**
    * Pulls live broker quotes and 5-level depth (Fyers or Upstox) for a connected user's
    * subscribed symbols, upserting every symbol into the authoritative live quote store
@@ -51,13 +91,27 @@ class MarketEngine {
     provider: LiveFeedProvider,
     symbols: string[],
     activeLadderSymbol?: string,
+    options?: { depthIntervalMs?: number },
   ): Promise<QuoteTick[]> {
     const now = Date.now();
     const feedTag: QuoteTick['feedSource'] = provider === 'UPSTOX' ? 'UPSTOX_LIVE' : 'FYERS_LIVE';
-    const liveQuotes =
-      provider === 'UPSTOX'
-        ? await fetchUpstoxLiveQuotes(userId, symbols)
-        : await fetchFyersLiveQuotes(userId, symbols);
+    let liveQuotes: Map<string, Partial<QuoteTick>>;
+    try {
+      liveQuotes =
+        provider === 'UPSTOX'
+          ? await fetchUpstoxLiveQuotes(userId, symbols)
+          : await fetchFyersLiveQuotes(userId, symbols);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `${provider} live feed error`;
+      const isExpired = /expired|revoked|unauthoriz|invalid token|udapi100050|401|-16|-17/i.test(msg);
+      this.setUserFeedState(userId, {
+        status: isExpired ? 'TOKEN_EXPIRED' : 'DEGRADED',
+        provider,
+        lastTickAt: this.getUserFeedState(userId).lastTickAt,
+        lastError: msg,
+      });
+      throw err;
+    }
     const updatedMap = new Map<string, QuoteTick>();
 
     for (const [rawSym, patch] of liveQuotes.entries()) {
@@ -102,13 +156,17 @@ class MarketEngine {
     }
 
     const ladderSym = activeLadderSymbol?.trim().toUpperCase();
-    // Upstox full quotes already carry 5-level depth; only fetch separate depth if missing or on Fyers
-    if (
-      ladderSym &&
-      !ladderSym.endsWith('-INDEX') &&
-      (provider === 'FYERS' || (updatedMap.get(ladderSym)?.bids.length ?? 0) === 0)
-    ) {
-      const depthTick = await this.fetchLiveDepthTick(userId, ladderSym, provider);
+    const depthMinInterval = options?.depthIntervalMs ?? 0;
+    const depthKey = `${userId}:${ladderSym ?? ''}`;
+    const lastDepthAt = this.lastDepthFetchAt.get(depthKey) ?? 0;
+    const shouldFetchDepth =
+      Boolean(ladderSym && !ladderSym.endsWith('-INDEX')) &&
+      (provider === 'FYERS' || (updatedMap.get(ladderSym!)?.bids.length ?? 0) === 0) &&
+      (depthMinInterval <= 0 || now - lastDepthAt >= depthMinInterval);
+
+    if (shouldFetchDepth && ladderSym) {
+      this.lastDepthFetchAt.set(depthKey, now);
+      const depthTick = await this.fetchLiveDepthTick(userId, ladderSym, provider).catch(() => null);
       if (depthTick) {
         updatedMap.set(ladderSym, depthTick);
       }
@@ -116,8 +174,24 @@ class MarketEngine {
 
     const updated = Array.from(updatedMap.values());
     if (updated.length > 0) {
+      this.setUserFeedState(userId, {
+        status: 'LIVE',
+        provider,
+        lastTickAt: now,
+        lastError: null,
+      });
       for (const listener of this.listeners) {
         listener(updated);
+      }
+    } else if (symbols.length > 0) {
+      const prev = this.getUserFeedState(userId);
+      if (prev.status !== 'TOKEN_EXPIRED') {
+        this.setUserFeedState(userId, {
+          status: 'DEGRADED',
+          provider,
+          lastTickAt: prev.lastTickAt,
+          lastError: `${provider} returned no active live quotes for the subscribed symbols.`,
+        });
       }
     }
     return updated;
@@ -424,11 +498,46 @@ class MarketEngine {
       return live;
     }
 
+    const istDayStr = (sec: number): string =>
+      new Date((sec + 19800) * 1000).toISOString().slice(0, 10);
+
+    const candles = live.candles.map((b) => ({ ...b }));
+    const liveQuote = this.quotes.get(sym);
+    if (liveQuote && liveQuote.ltp > 0 && candles.length > 0) {
+      const bucketSec = this.getBucketSeconds(timeframe);
+      const last = candles[candles.length - 1];
+      if (timeframe === '1D') {
+        const quoteSec = Math.floor(liveQuote.timestamp / 1000);
+        if (istDayStr(last.time) === istDayStr(quoteSec)) {
+          last.high = Math.max(last.high, liveQuote.ltp, liveQuote.high || liveQuote.ltp);
+          last.low = Math.min(last.low, liveQuote.ltp, liveQuote.low || liveQuote.ltp);
+          last.close = liveQuote.ltp;
+        }
+      } else {
+        const curBucket = Math.floor(liveQuote.timestamp / (bucketSec * 1000)) * bucketSec;
+        if (curBucket === last.time) {
+          last.high = Math.max(last.high, liveQuote.ltp);
+          last.low = Math.min(last.low, liveQuote.ltp);
+          last.close = liveQuote.ltp;
+        } else if (curBucket > last.time && liveQuote.timestamp - last.time * 1000 < 4 * 60 * 60 * 1000) {
+          candles.push({
+            time: curBucket,
+            open: last.close,
+            high: Math.max(last.close, liveQuote.ltp),
+            low: Math.min(last.close, liveQuote.ltp),
+            close: liveQuote.ltp,
+            volume: 0,
+            vwap: liveQuote.vwap > 0 ? liveQuote.vwap : last.vwap,
+          });
+        }
+      }
+    }
+
     const key = `${sym}::${timeframe}`;
-    this.candleCache.set(key, live.candles);
+    this.candleCache.set(key, candles);
     return {
       ok: true,
-      candles: live.candles,
+      candles,
       feedSource: provider === 'UPSTOX' ? 'UPSTOX_LIVE' : 'FYERS_LIVE',
     };
   }

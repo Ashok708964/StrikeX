@@ -21,6 +21,15 @@ export interface UnderlyingConfig {
   annualVol: number;
 }
 
+const MONTH_ABBR = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+
+function computeFallbackMcxFrontMonthSymbol(root: 'CRUDEOIL' | 'NATURALGAS'): string {
+  const now = new Date();
+  const yy = String(now.getUTCFullYear()).slice(-2);
+  const mmm = MONTH_ABBR[now.getUTCMonth()] || 'DEC';
+  return `MCX:${root}${yy}${mmm}FUT`;
+}
+
 export const UNDERLYINGS: Record<string, UnderlyingConfig> = {
   NIFTY: {
     underlying: 'NIFTY',
@@ -44,28 +53,6 @@ export const UNDERLYINGS: Record<string, UnderlyingConfig> = {
     expiries: [],
     annualVol: 0.168,
   },
-  FINNIFTY: {
-    underlying: 'FINNIFTY',
-    spotSymbol: 'NSE:FINNIFTY-INDEX',
-    exchange: 'NSE',
-    spotBase: 24120,
-    strikeStep: 50,
-    lotSize: 65,
-    freezeQty: 1800,
-    expiries: [],
-    annualVol: 0.155,
-  },
-  MIDCPNIFTY: {
-    underlying: 'MIDCPNIFTY',
-    spotSymbol: 'NSE:MIDCPNIFTY-INDEX',
-    exchange: 'NSE',
-    spotBase: 12860,
-    strikeStep: 25,
-    lotSize: 120,
-    freezeQty: 2800,
-    expiries: [],
-    annualVol: 0.175,
-  },
   SENSEX: {
     underlying: 'SENSEX',
     spotSymbol: 'BSE:SENSEX-INDEX',
@@ -88,7 +75,151 @@ export const UNDERLYINGS: Record<string, UnderlyingConfig> = {
     expiries: [],
     annualVol: 0.165,
   },
+  FINNIFTY: {
+    underlying: 'FINNIFTY',
+    spotSymbol: 'NSE:FINNIFTY-INDEX',
+    exchange: 'NSE',
+    spotBase: 24120,
+    strikeStep: 50,
+    lotSize: 65,
+    freezeQty: 1800,
+    expiries: [],
+    annualVol: 0.155,
+  },
+  MIDCPNIFTY: {
+    underlying: 'MIDCPNIFTY',
+    spotSymbol: 'NSE:MIDCPNIFTY-INDEX',
+    exchange: 'NSE',
+    spotBase: 12860,
+    strikeStep: 25,
+    lotSize: 120,
+    freezeQty: 2800,
+    expiries: [],
+    annualVol: 0.175,
+  },
+  CRUDEOIL: {
+    underlying: 'CRUDEOIL',
+    spotSymbol: computeFallbackMcxFrontMonthSymbol('CRUDEOIL'),
+    exchange: 'MCX',
+    spotBase: 6100,
+    strikeStep: 50,
+    lotSize: 100,
+    freezeQty: 10000,
+    expiries: [],
+    annualVol: 0.32,
+  },
+  NATURALGAS: {
+    underlying: 'NATURALGAS',
+    spotSymbol: computeFallbackMcxFrontMonthSymbol('NATURALGAS'),
+    exchange: 'MCX',
+    spotBase: 260,
+    strikeStep: 5,
+    lotSize: 1250,
+    freezeQty: 60000,
+    expiries: [],
+    annualVol: 0.45,
+  },
 };
+
+let mcxResolvedAt = 0;
+let mcxResolvePromise: Promise<void> | null = null;
+
+/**
+ * Resolves the exact active front-month MCX Crude Oil & Natural Gas futures from Fyers public MCX_COM.csv
+ * so candles, quotes, and options-chain-v3 always target the current live contract.
+ */
+export async function ensureLiveMcxFrontMonthFutures(): Promise<void> {
+  if (mcxResolvedAt > 0 && Date.now() - mcxResolvedAt < 6 * 60 * 60 * 1000) {
+    return;
+  }
+  if (mcxResolvePromise) return mcxResolvePromise;
+
+  mcxResolvePromise = (async () => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
+      const res = await fetch('https://public.fyers.in/sym_details/MCX_COM.csv', {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) return;
+      const text = await res.text();
+      const nowSec = Math.floor(Date.now() / 1000);
+      const best: Record<'CRUDEOIL' | 'NATURALGAS', { symbol: string; expiryEpoch: number; desc: string; tickSize: number } | null> = {
+        CRUDEOIL: null,
+        NATURALGAS: null,
+      };
+
+      for (const line of text.split('\n')) {
+        if (!line.includes('MCX:CRUDEOIL') && !line.includes('MCX:NATURALGAS')) continue;
+        const cols = line.split(',');
+        if (cols.length < 10) continue;
+        const fyersSym = cols[9]?.trim().toUpperCase();
+        if (!fyersSym || !fyersSym.endsWith('FUT')) continue;
+        const root = /^MCX:CRUDEOIL\d{2}[A-Z]{3}FUT$/.test(fyersSym)
+          ? 'CRUDEOIL'
+          : /^MCX:NATURALGAS\d{2}[A-Z]{3}FUT$/.test(fyersSym)
+            ? 'NATURALGAS'
+            : null;
+        if (!root) continue;
+        const expiryEpoch = Number(cols[8] || '0');
+        if (!Number.isFinite(expiryEpoch) || expiryEpoch < nowSec - 86400) continue;
+        const cur = best[root];
+        if (!cur || expiryEpoch < cur.expiryEpoch) {
+          best[root] = {
+            symbol: fyersSym,
+            expiryEpoch,
+            desc: cols[1]?.trim() || fyersSym,
+            tickSize: Number.parseFloat(cols[4] || '0.1') || 0.1,
+          };
+        }
+      }
+
+      for (const root of ['CRUDEOIL', 'NATURALGAS'] as const) {
+        const chosen = best[root];
+        if (!chosen) continue;
+        UNDERLYINGS[root].spotSymbol = chosen.symbol;
+        upsertInstrument({
+          symbol: chosen.symbol,
+          displayName: root === 'CRUDEOIL' ? 'CRUDE OIL' : 'NATURAL GAS',
+          underlying: root,
+          exchange: 'MCX',
+          segment: 'FO',
+          instrumentType: 'FUT',
+          lotSize: UNDERLYINGS[root].lotSize,
+          tickSize: chosen.tickSize,
+          freezeQty: UNDERLYINGS[root].freezeQty,
+          basePrice: UNDERLYINGS[root].spotBase,
+        });
+      }
+      mcxResolvedAt = Date.now();
+    } catch {
+      // Non-fatal: fallback computed front-month symbol remains usable
+    } finally {
+      mcxResolvePromise = null;
+    }
+  })();
+
+  return mcxResolvePromise;
+}
+
+export function getChartUnderlyingsList(): Array<{
+  label: string;
+  underlying: string;
+  symbol: string;
+  exchange: Exchange;
+}> {
+  return [
+    { label: 'NIFTY', underlying: 'NIFTY', symbol: UNDERLYINGS.NIFTY.spotSymbol, exchange: 'NSE' },
+    { label: 'BANKNIFTY', underlying: 'BANKNIFTY', symbol: UNDERLYINGS.BANKNIFTY.spotSymbol, exchange: 'NSE' },
+    { label: 'SENSEX', underlying: 'SENSEX', symbol: UNDERLYINGS.SENSEX.spotSymbol, exchange: 'BSE' },
+    { label: 'BANKEX', underlying: 'BANKEX', symbol: UNDERLYINGS.BANKEX.spotSymbol, exchange: 'BSE' },
+    { label: 'FINNIFTY', underlying: 'FINNIFTY', symbol: UNDERLYINGS.FINNIFTY.spotSymbol, exchange: 'NSE' },
+    { label: 'MIDCAPNIFTY', underlying: 'MIDCPNIFTY', symbol: UNDERLYINGS.MIDCPNIFTY.spotSymbol, exchange: 'NSE' },
+    { label: 'CRUDE OIL', underlying: 'CRUDEOIL', symbol: UNDERLYINGS.CRUDEOIL.spotSymbol, exchange: 'MCX' },
+    { label: 'NATURAL GAS', underlying: 'NATURALGAS', symbol: UNDERLYINGS.NATURALGAS.spotSymbol, exchange: 'MCX' },
+  ];
+}
 
 const instrumentMap = new Map<string, Instrument>();
 let lastMasterSyncAt = 0;
@@ -193,6 +324,30 @@ function buildBuiltInMaster(): void {
       tickSize: 0.01,
       freezeQty: 0,
       basePrice: 13.84,
+    },
+    {
+      symbol: UNDERLYINGS.CRUDEOIL.spotSymbol,
+      displayName: 'CRUDE OIL',
+      underlying: 'CRUDEOIL',
+      exchange: 'MCX',
+      segment: 'FO',
+      instrumentType: 'FUT',
+      lotSize: 100,
+      tickSize: 1.0,
+      freezeQty: 10000,
+      basePrice: 6100,
+    },
+    {
+      symbol: UNDERLYINGS.NATURALGAS.spotSymbol,
+      displayName: 'NATURAL GAS',
+      underlying: 'NATURALGAS',
+      exchange: 'MCX',
+      segment: 'FO',
+      instrumentType: 'FUT',
+      lotSize: 1250,
+      tickSize: 0.1,
+      freezeQty: 60000,
+      basePrice: 260,
     },
   ];
 
@@ -328,6 +483,7 @@ export async function syncFyersSymbolMaster(): Promise<{
     { url: 'https://public.fyers.in/sym_details/BSE_CM.csv', exchange: 'BSE', segment: 'CM' },
     { url: 'https://public.fyers.in/sym_details/NSE_FO.csv', exchange: 'NSE', segment: 'FO' },
     { url: 'https://public.fyers.in/sym_details/BSE_FO.csv', exchange: 'BSE', segment: 'FO' },
+    { url: 'https://public.fyers.in/sym_details/MCX_COM.csv', exchange: 'MCX', segment: 'FO' },
   ];
 
   let count = 0;
